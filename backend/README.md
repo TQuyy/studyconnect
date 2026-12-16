@@ -34,3 +34,12 @@ If registration is retried for an email already in `Pending Verification`, the A
 - `GET /api/students/profile/{student_id}` — Xem hồ sơ sinh viên từ PostgreSQL (`users` + `student_profiles`, `student_id` dạng UUID; trả đủ `departmentId`, `privacySettings`, `cohortYear`, `studentCode`, `major`, `bio`, `avatarUrl`).
 - `PUT /api/students/profile/{student_id}` — Cập nhật hồ sơ sinh viên trong PostgreSQL (hỗ trợ cả `snake_case` và `camelCase`, bắt lỗi trùng `studentCode` -> `409` và `departmentId` không tồn tại -> `400`).
 - `Socket.IO` (cùng cổng server tại `/socket.io`) — hỗ trợ các sự kiện: `join_room`, `send_message`, `receive_message`, `typing`, `leave_room` (bắt buộc vào phòng mới được gửi/typing, tách tiền tố phòng nội bộ tránh đụng `sid`, giới hạn LRU RAM và chặn URL không phải `http/https`).
+
+### Admin Users & Role Scope (T-13, chỉ `SchoolAdmin`)
+Xem chi tiết đặc tả & mẫu JSON tại `docs/api-t13.md`:
+- `GET /api/admin/users` — Danh sách, tìm kiếm & lọc tài khoản (`q`, `status`, `role`, `department_id`, `page`, `limit`).
+- `GET /api/admin/users/{user_id}` — Xem chi tiết 1 tài khoản kèm danh sách vai trò/phạm vi.
+- `PATCH /api/admin/users/{user_id}/status` — Khóa tạm thời (`Temporarily Suspended`), vô hiệu hóa (`Disabled`), hoặc mở khóa (`Active`) tài khoản (ghi `audit_logs` & `notifications`).
+- `POST /api/admin/users/staff` — Tạo mới tài khoản `DepartmentAdmin` / `Moderator` ở trạng thái `Active` kèm phạm vi phân công.
+- `PUT /api/admin/users/{user_id}/roles` — Gán hoặc cập nhật phạm vi `DepartmentAdmin` / `Moderator` cho tài khoản đã có.
+- `DELETE /api/admin/users/{user_id}/roles/{assignment_id}` — Thu hồi một phân công vai trò/phạm vi cụ thể.
