@@ -21,12 +21,6 @@ const workspaceNavItems = [
   { to: '/rooms/create', label: 'Tạo phòng', icon: Plus, end: false },
 ]
 
-const authNavItems = [
-  { to: '/login', label: 'Đăng nhập', icon: LogIn },
-  { to: '/register', label: 'Đăng ký', icon: UserPlus },
-  { to: '/verify-otp', label: 'Xác thực OTP', icon: KeyRound },
-]
-
 // Mục quản trị: chỉ hiện với vai trò quản trị tương ứng (server vẫn kiểm tra quyền)
 const adminNavItems = [
   {
