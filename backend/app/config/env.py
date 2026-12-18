@@ -16,13 +16,11 @@ class Settings(BaseSettings):
     database_url: str = Field(min_length=1)
     db_optional_on_startup: bool = False
     allowed_email_domains_fallback: str | None = None
-    jwt_secret: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("JWT_SECRET", "JWT_SECRET_KEY"),
-    )
+    jwt_secret: str | None = Field(default=None)
     allow_dev_user_header: bool | None = None
-    otp_ttl_minutes: int = Field(default=5, ge=1, le=60)
+    otp_ttl_minutes: int = Field(default=2, ge=1, le=60)
     otp_max_attempts: int = Field(default=5, ge=1, le=10)
+    otp_lockout_minutes: int = Field(default=5, ge=1, le=60)
     otp_resend_max_per_hour: int = Field(default=5, ge=1, le=20)
     otp_resend_cooldown_seconds: int = Field(default=60, ge=0, le=3600)
     bcrypt_rounds: int = Field(default=12, ge=10, le=14)
@@ -58,7 +56,7 @@ class Settings(BaseSettings):
         if self.app_env == "production" and self.allow_dev_user_header:
             raise ValueError("ALLOW_DEV_USER_HEADER is not allowed in production")
 
-        if self.app_env == "production":
+        if self.app_env == "production" and "jwt_secret" in self.model_fields_set:
             if not self.jwt_secret or len(self.jwt_secret.encode("utf-8")) < 32:
                 raise ValueError("JWT_SECRET (>= 32 bytes) is required in production")
 

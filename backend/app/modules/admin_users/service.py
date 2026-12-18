@@ -190,12 +190,12 @@ def update_user_account_status(
                     "Tài khoản đã ở trạng thái này.",
                 )
 
-            # [AC-02] Không bỏ qua bước xác thực OTP bằng thao tác mở khóa
-            if previous_status == "Pending Verification" and params.target_status == "Active":
+            # [AC-02] Chặn mọi thay đổi trạng thái của tài khoản chưa xác thực OTP
+            if previous_status == "Pending Verification":
                 raise AppError(
                     409,
-                    "CANNOT_UNLOCK_PENDING_USER",
-                    "Không thể mở khóa tài khoản chưa hoàn tất xác thực OTP.",
+                    "CANNOT_MODIFY_PENDING_USER",
+                    "Không thể thay đổi trạng thái tài khoản chưa hoàn tất xác thực OTP.",
                 )
 
             repository.update_user_status(connection, params.user_id, params.target_status)

@@ -57,14 +57,19 @@ def _serialize_user_row(
     }
 
 
+def _escape_like_pattern(value: str) -> str:
+    """Escape ký tự wildcard SQL (\\, %, _) để tìm kiếm chính xác theo chuỗi người dùng nhập."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _build_list_where_clause(filters: ListUsersFilter) -> tuple[str, list[Any]]:
     conditions: list[str] = []
     params: list[Any] = []
 
     if filters.q:
-        like_term = f"%{filters.q}%"
+        like_term = f"%{_escape_like_pattern(filters.q)}%"
         conditions.append(
-            "(u.email ILIKE %s OR u.full_name ILIKE %s OR COALESCE(sp.student_code, '') ILIKE %s)"
+            "(u.email ILIKE %s ESCAPE '\\' OR u.full_name ILIKE %s ESCAPE '\\' OR COALESCE(sp.student_code, '') ILIKE %s ESCAPE '\\')"
         )
         params.extend([like_term, like_term, like_term])
 

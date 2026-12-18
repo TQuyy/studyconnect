@@ -116,7 +116,7 @@ def test_list_and_get_user_detail_with_filters(
     admin_users_env: tuple[TestClient, SeedData, list[str]],
 ) -> None:
     """Tra cứu danh sách tài khoản với filter q, status, role, department_id và xem chi tiết."""
-    client, seed, _ = admin_users_env
+    client, seed, extra_user_ids = admin_users_env
     headers = _auth_headers(seed.school_admin_id)
 
     res_dept = client.get(
@@ -150,6 +150,29 @@ def test_list_and_get_user_detail_with_filters(
     missing_res = client.get(f"/api/admin/users/{uuid.uuid4()}", headers=headers)
     assert missing_res.status_code == 404
     assert missing_res.json()["errorCode"] == "USER_NOT_FOUND"
+
+    # Ký tự wildcard SQL (%, _) phải được escape, không khớp toàn bộ bảng
+    clean_user_id = str(uuid.uuid4())
+    extra_user_ids.append(clean_user_id)
+    with client.app.state.db_pool.connection() as conn:
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO users (user_id, email, password_hash, full_name, status) VALUES (%s, %s, %s, %s, 'Active')",
+                (clean_user_id, f"clean.{uuid.uuid4().hex[:8]}@student.hcmus.edu.vn", "hash", "Clean User"),
+            )
+
+    res_percent = client.get("/api/admin/users", headers=headers, params={"q": "%"})
+    assert res_percent.status_code == 200
+    percent_ids = {item["userId"] for item in res_percent.json()["data"]["items"]}
+    assert seed.student_id not in percent_ids
+    assert clean_user_id not in percent_ids
+
+    res_underscore = client.get("/api/admin/users", headers=headers, params={"q": "_"})
+    assert res_underscore.status_code == 200
+    underscore_ids = {item["userId"] for item in res_underscore.json()["data"]["items"]}
+    # Email seed chứa dấu '_' thật nên khớp, còn user không chứa '_' thì không khớp
+    assert seed.student_id in underscore_ids
+    assert clean_user_id not in underscore_ids
 
 
 def test_lock_disable_and_unlock_student_account_with_audit_and_instant_jwt_block(
@@ -199,14 +222,27 @@ def test_lock_disable_and_unlock_student_account_with_audit_and_instant_jwt_bloc
     assert no_reason.status_code == 400
     assert no_reason.json()["errorCode"] == "LOCK_REASON_REQUIRED"
 
-    # 4. Không cho mở khóa tài khoản Pending Verification
-    unlock_pending = client.patch(
-        f"/api/admin/users/{seed.pending_user_id}/status",
-        headers=admin_headers,
-        json={"status": "Active"},
-    )
-    assert unlock_pending.status_code == 409
-    assert unlock_pending.json()["errorCode"] == "CANNOT_UNLOCK_PENDING_USER"
+    # 4. Chặn mọi thay đổi trạng thái của tài khoản Pending Verification (chống lách OTP 2 bước)
+    for target_status, body in (
+        ("Active", {"status": "Active"}),
+        ("Disabled", {"status": "Disabled", "reason": "Bypass test"}),
+        ("Temporarily Suspended", {"status": "Temporarily Suspended", "reason": "Bypass test"}),
+    ):
+        pending_change = client.patch(
+            f"/api/admin/users/{seed.pending_user_id}/status",
+            headers=admin_headers,
+            json=body,
+        )
+        assert pending_change.status_code == 409, f"Failed for {target_status}"
+        assert pending_change.json()["errorCode"] == "CANNOT_MODIFY_PENDING_USER"
+
+    with client.app.state.db_pool.connection() as conn:
+        pending_status_row = conn.execute(
+            "SELECT status::text FROM users WHERE user_id = %s::uuid",
+            (seed.pending_user_id,),
+        ).fetchone()
+    assert pending_status_row is not None
+    assert pending_status_row[0] == "Pending Verification"
 
     # 5. Khóa tạm thời sinh viên -> 200, JWT của sinh viên lập tức bị chặn 403 ở /api/auth/me
     assert client.get("/api/auth/me", headers=student_headers).status_code == 200

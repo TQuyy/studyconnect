@@ -151,7 +151,7 @@ Tài liệu đặc tả các endpoint Backend cho tính năng **Admin trường 
     - `"Active"`: mở khóa tài khoản đang bị khóa (`reason` tùy chọn)
   - Không cho phép tự khóa chính mình (`400 CANNOT_MODIFY_OWN_STATUS`).
   - Không cho phép khóa tài khoản có vai trò `SchoolAdmin` (`403 CANNOT_LOCK_SCHOOL_ADMIN`).
-  - Không cho phép mở khóa tài khoản đang `Pending Verification` (`409 CANNOT_UNLOCK_PENDING_USER`).
+  - Không cho phép thay đổi trạng thái (khóa, vô hiệu hóa hoặc mở khóa) tài khoản đang `Pending Verification` (`409 CANNOT_MODIFY_PENDING_USER`, bảo toàn `AC-02`).
   - Hiệu lực tức thì: ngay sau khi khóa, JWT hiện tại của người dùng đó sẽ bị chặn `403` ở mọi API bảo vệ.
   - Tự động ghi `audit_logs` (`SUSPEND_USER` / `DISABLE_USER` / `UNLOCK_USER`) và gửi thông báo `notifications`.
 
@@ -386,6 +386,6 @@ Tài liệu đặc tả các endpoint Backend cho tính năng **Admin trường 
 | `404` | `USER_NOT_FOUND` | Không tìm thấy `user_id` |
 | `404` | `ROLE_ASSIGNMENT_NOT_FOUND` | Không tìm thấy `assignment_id` thuộc `user_id` |
 | `409` | `USER_STATUS_UNCHANGED` | Trạng thái mới trùng với trạng thái hiện tại |
-| `409` | `CANNOT_UNLOCK_PENDING_USER` | Cố mở khóa tài khoản đang `Pending Verification` |
+| `409` | `CANNOT_MODIFY_PENDING_USER` | Cố thay đổi trạng thái tài khoản đang `Pending Verification` |
 | `409` | `USER_NOT_ACTIVE` | Cố phân công vai trò cho tài khoản không ở trạng thái `Active` |
 | `409` | `EMAIL_ALREADY_REGISTERED` | Email đã tồn tại khi tạo tài khoản staff mới |

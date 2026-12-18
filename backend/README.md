@@ -3,7 +3,7 @@
 ## Setup
 
 1. Use Python 3.11, 3.12, or 3.13 (standard Windows/macOS/Linux Python build).
-2. Create the PostgreSQL database and apply `backend/migrations/001_init_schema.sql` from the repository root.
+2. Create the PostgreSQL database and apply `backend/migrations/001_init_schema.sql`, `backend/migrations/002_seed_departments.sql`, and `backend/migrations/003_add_otp_lockout.sql` from the repository root.
 3. From `backend/`, create a virtual environment and install pinned dependencies with `pip install -r requirements.lock` (or `pip install -r requirements.txt`).
 4. Copy `.env.example` to `.env` and configure:
    - `DATABASE_URL` (cho Auth & Hồ sơ sinh viên — có thể đặt `DB_OPTIONAL_ON_STARTUP=true` khi dev local nếu chỉ test Storage/Chat trước).
@@ -25,7 +25,7 @@ The local default `OTP_DELIVERY=console` writes the verification code to the bac
 - `POST /api/auth/logout` — Stateless JWT logout acknowledgement (`200 OK`). **Lưu ý cho FE**: JWT mặc định có thời hạn ngắn (`JWT_EXPIRE_MINUTES=60`); ngay khi gọi `/api/auth/logout`, FE bắt buộc phải xóa `access_token` khỏi `localStorage` và state ngay lập tức.
 - `GET /api/auth/me` — Requires `Authorization: Bearer <access_token>`. Returns the current active user profile (`id`, `email`, `full_name`, `role`, `faculty_id`, `status`).
 
-Email domains are loaded from the `allowed_email_domains` row in `system_configs`. If that setting is missing or empty, the backend uses `ALLOWED_EMAIL_DOMAINS_FALLBACK` from `.env.example` and logs a warning. A database connection/query failure is not hidden by this fallback. OTP lifetime, failed-attempt limit, resend frequency, resend cooldown, and bcrypt work factor are configured with `OTP_TTL_MINUTES`, `OTP_MAX_ATTEMPTS`, `OTP_RESEND_MAX_PER_HOUR`, `OTP_RESEND_COOLDOWN_SECONDS`, and `BCRYPT_ROUNDS`.
+Email domains are loaded from the `allowed_email_domains` row in `system_configs`. If that setting is missing or empty, the backend uses `ALLOWED_EMAIL_DOMAINS_FALLBACK` from `.env.example` and logs a warning. A database connection/query failure is not hidden by this fallback. OTP lifetime (default `2` minutes), failed-attempt limit (default `5`), lockout duration (default `5` minutes), resend frequency, resend cooldown, and bcrypt work factor are configured with `OTP_TTL_MINUTES`, `OTP_MAX_ATTEMPTS`, `OTP_LOCKOUT_MINUTES`, `OTP_RESEND_MAX_PER_HOUR`, `OTP_RESEND_COOLDOWN_SECONDS`, and `BCRYPT_ROUNDS`.
 
 If registration is retried for an email already in `Pending Verification`, the API responds with `409 EMAIL_VERIFICATION_PENDING`; use `/api/auth/resend-otp` to issue another code. The hourly send cap includes the initial registration OTP.
 
