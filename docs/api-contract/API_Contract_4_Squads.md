@@ -110,7 +110,9 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 | `GET` | `/api/auth/me` | Bearer JWT (`Active`) | S1 / `T-03` | `FR-AUTH-04..05` | BE đã có |
 | `GET` | `/api/admin/users` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-AUTH-05`, `FR-ADMIN-01` | Sprint 2 |
 | `PATCH` | `/api/admin/users/{user_id}/status` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-AUTH-06`, `FR-ADMIN-06` | Sprint 2 |
-| `POST` | `/api/admin/users/{user_id}/roles` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-ADMIN-01`, `OPEN-08..09` | Sprint 2 |
+| `PUT` | `/api/admin/users/{user_id}/roles` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-ADMIN-01`, `OPEN-08..09` | Sprint 2 |
+| `POST` | `/api/admin/users/staff` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-ADMIN-01`, `OPEN-08..09` | Sprint 2 |
+| `GET` | `/api/admin/users/{user_id}` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-AUTH-05`, `FR-ADMIN-01` | Sprint 2 |
 | `DELETE` | `/api/admin/users/{user_id}/roles/{assignment_id}` | `SchoolAdmin` | S2 / `T-13`, `T-14` | `FR-ADMIN-01` | Sprint 2 |
 | `GET` | `/api/study-groups/{group_id}/contributions/me` | Group Member (`Active`) | S3 / `T-21`, `T-22` | `FR-RATE-01..05`, `OPEN-06..07` | Sprint 3 |
 | `GET` | `/api/study-groups/{group_id}/contributions` | Group `Leader` hoặc `Admin` | S3 / `T-21`, `T-22` | `FR-RATE-05`, `OPEN-07` | Sprint 3 |
@@ -195,7 +197,7 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 - **`POST /api/auth/logout` Response `200 OK`:** `{ "success": true, "message": "Đăng xuất thành công.", "data": null }` *(FE bắt buộc gọi `clearAuthSession()` xóa ngay `studyconnect_access_token`)*.
 
 #### A5. Quản trị Tài khoản & Phân công Phạm vi (`SchoolAdmin`) — Sprint 2 (`T-13`, `T-14`)
-1. **`GET /api/admin/users?q=&role=&status=&departmentId=&page=1&limit=20`**
+1. **`GET /api/admin/users?q=&role=&status=&department_id=&page=1&limit=20`** *(chấp nhận cả `department_id` lẫn `departmentId`; nếu truyền cả hai mà khác nhau → `400 INVALID_REQUEST`)*
    - Trả danh sách người dùng kèm mảng `assignments: [{ assignmentId, role, departmentId, departmentName, assignedCategory }]` và `pagination`.
 2. **`PATCH /api/admin/users/{user_id}/status`** (`FR-AUTH-06`, ghi `AuditLog` + `Notification`)
    - **Request Body:**
@@ -205,17 +207,22 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
        "reason": "Vi phạm quy chế chia sẻ tài liệu không phù hợp (Báo cáo #R-102)."
      }
      ```
-   - **Quy tắc:** `status` chỉ nhận `'Active'`, `'Temporarily Suspended'`, `'Disabled'`. Khi khóa tài khoản bắt buộc có `reason` (`400 REASON_REQUIRED`). Không cho tự khóa chính mình (`409 CANNOT_MODIFY_SELF`).
-3. **`POST /api/admin/users/{user_id}/roles`** & **`DELETE /api/admin/users/{user_id}/roles/{assignment_id}`** (`FR-ADMIN-01`)
-   - **Request Body (`POST`):**
+   - **Quy tắc:** `status` chỉ nhận `'Active'`, `'Temporarily Suspended'`, `'Disabled'`. `reason` (tối đa 1000 ký tự, chấp nhận bí danh `note`) **chỉ bắt buộc khi khóa / vô hiệu hóa** (`400 LOCK_REASON_REQUIRED`), tùy chọn khi mở khóa. Không cho tự đổi trạng thái chính mình (`400 CANNOT_MODIFY_OWN_STATUS`); không khóa được `SchoolAdmin` (`403 CANNOT_LOCK_SCHOOL_ADMIN`); trạng thái không đổi (`409 USER_STATUS_UNCHANGED`); tài khoản chưa xác thực OTP (`409 CANNOT_MODIFY_PENDING_USER`).
+3. **`PUT /api/admin/users/{user_id}/roles`** & **`DELETE /api/admin/users/{user_id}/roles/{assignment_id}?reason=`** (`FR-ADMIN-01`)
+   - **Request Body (`PUT`):**
      ```json
      {
        "role": "DepartmentAdmin",
-       "departmentId": "2c19d7b0-63f4-4c68-9b7a-8b9f7f0f1111",
-       "assignedCategory": null
+       "department_ids": ["2c19d7b0-63f4-4c68-9b7a-8b9f7f0f1111"],
+       "assigned_category": null,
+       "reason": "Phân công Admin khoa học kỳ 1."
      }
      ```
-   - **Quy tắc:** Nếu `role == "DepartmentAdmin"` mà thiếu `departmentId` $\rightarrow$ trả `400 DEPARTMENT_REQUIRED_FOR_ADMIN`. Mọi thao tác gán/thu hồi vai trò bắt buộc ghi `audit_logs` (`action = 'ASSIGN_ROLE'` / `'REVOKE_ROLE'`).
+   - **Quy tắc:** `role` chỉ nhận `'DepartmentAdmin'` hoặc `'Moderator'`; `department_ids` chấp nhận cả `departmentIds`, `assigned_category` chấp nhận cả `assignedCategory`. Nếu `role == "DepartmentAdmin"` mà thiếu khoa $\rightarrow$ `400 DEPARTMENT_REQUIRED`; khoa không tồn tại $\rightarrow$ `400 DEPARTMENT_NOT_FOUND`. `Moderator` có thể không gắn khoa (hàng đợi chung). Trả `200 OK` với tài khoản đã cập nhật. Mọi thao tác gán/thu hồi vai trò bắt buộc ghi `audit_logs` (`action = 'ASSIGN_ROLE'` / `'REVOKE_ROLE'`).
+4. **`POST /api/admin/users/staff`** (`FR-ADMIN-01`) — Tạo tài khoản Admin khoa / Moderator
+   - **Request Body:** `{ "email": "...", "full_name": "...", "password": "...", "role": "DepartmentAdmin", "department_ids": ["..."], "assigned_category": null }` *(`full_name`, `department_ids`, `assigned_category` chấp nhận thêm dạng camelCase)*.
+   - **Quy tắc:** email phải thuộc domain trường (`400 EMAIL_DOMAIN_NOT_ALLOWED`), chưa tồn tại (`409 EMAIL_ALREADY_REGISTERED`); `password` 8–72 byte UTF-8. Trả `201 Created`.
+5. **`GET /api/admin/users/{user_id}`** — Chi tiết tài khoản kèm `assignments`; không tồn tại $\rightarrow$ `404 USER_NOT_FOUND`.
 
 #### A6. Đánh giá Đóng góp 50/50 Ẩn danh — Sprint 3 (`T-21`, `T-22`)
 1. **`GET /api/study-groups/{group_id}/contributions/me`** (Dành cho mọi thành viên `ACTIVE` xem điểm cá nhân — `OPEN-06`, `OPEN-07`)
@@ -293,6 +300,7 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 | `GET` | `/api/study-groups/{group_id}` | Optional JWT *(Link trực tiếp)* | S1 / `T-05`, `T-12` | `FR-JOIN-02`, `OPEN-03` | BE đã có |
 | `PATCH` | `/api/study-groups/{group_id}` | Group `Leader` | S2 / `T-15`, `T-16` | `FR-GROUP-06`, `FR-JOIN-05` | Sprint 2 |
 | `POST` | `/api/study-groups/{group_id}/join-requests` | Bearer JWT (`Active`) | S2 / `T-15`, `T-16` | `FR-JOIN-03..07`, `OPEN-04` | Sprint 2 |
+| `POST` | `/api/study-groups/{group_id}/join` | Bearer JWT (`Active`) | S2 / `T-15`, `T-16` | `FR-JOIN-03..08`, `OPEN-04` | Sprint 2 |
 | `GET` | `/api/study-groups/{group_id}/join-requests` | Group `Leader`, `ViceLeader` | S2 / `T-15`, `T-16` | `FR-JOIN-06`, `AC-06` | Sprint 2 |
 | `POST` | `/api/study-groups/{group_id}/join-requests/{request_id}/approve` | Group `Leader`, `ViceLeader` | S2 / `T-15`, `T-16` | `FR-JOIN-06`, `OPEN-11` | Sprint 2 |
 | `POST` | `/api/study-groups/{group_id}/join-requests/{request_id}/reject` | Group `Leader`, `ViceLeader` | S2 / `T-15`, `T-16` | `FR-JOIN-06` | Sprint 2 |
@@ -394,6 +402,7 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 - **Duyệt / Từ chối bởi `Leader` hoặc `ViceLeader` (`AC-06`):**
   - `POST /api/study-groups/{group_id}/join-requests/{request_id}/approve` *(kiểm tra lại ứng viên vẫn `< 10` nhóm và phòng còn chỗ trong transaction, cập nhật `last_activity_at = NOW()`)*.
   - `POST /api/study-groups/{group_id}/join-requests/{request_id}/reject` Body: `{ "reason": "..." }`.
+- **`POST /api/study-groups/{group_id}/join`** *(endpoint tương đương `/join-requests`, cùng nghiệp vụ & cùng body `{ "inviteCode": "..." }` — chấp nhận cả `invite_code`)*: luôn trả `201 Created` với `data: { result: "Joined" | "Pending" | "Waitlisted", joinOutcome: "JOINED_IMMEDIATELY" | "PENDING_APPROVAL" | "WAITLISTED", waitlistPosition: <số> | null, ... }`. Khác `/join-requests` ở chỗ nhánh vào ngay trả `201` thay vì `200`.
 
 #### B3. Danh sách Chờ (`Waitlist` tối đa 5 người & Giữ chỗ 24h) — Sprint 2 (`T-17`, `T-18`)
 1. **`POST /api/study-groups/{group_id}/waitlist`** (`OPEN-02`, `OPEN-03`, `AC-05`)
@@ -473,7 +482,8 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 | `Socket.IO` | `/socket.io` (`join_room`, `send_message`, `typing`, `delete_message`...) | Group Member (`Active`) | S1 & S3 / `T-07`, `T-25` | `FR-CHAT-01..04` | BE đã có base Socket |
 | `GET` | `/api/notifications` | Bearer JWT (`Active`) | S2 / `T-19`, `T-20` | `BR-17` | Sprint 2 |
 | `PATCH` | `/api/notifications/{notification_id}/read` | Notification Owner | S2 / `T-19`, `T-20` | `BR-17` | Sprint 2 |
-| `POST` | `/api/notifications/read-all` | Bearer JWT (`Active`) | S2 / `T-19`, `T-20` | `BR-17` | Sprint 2 |
+| `GET` | `/api/notifications/unread-count` | Bearer JWT (`Active`) | S2 / `T-19`, `T-20` | `BR-17` | Sprint 2 |
+| `PATCH` | `/api/notifications/read-all` | Bearer JWT (`Active`) | S2 / `T-19`, `T-20` | `BR-17` | Sprint 2 |
 | `GET` | `/api/admin/dashboard/summary` | `SchoolAdmin`, `DepartmentAdmin` | S4 / `T-35`, `T-36` | `FR-ADMIN-08` | Sprint 4 |
 | `GET` | `/api/admin/audit-logs` | `SchoolAdmin` *(và `DepartmentAdmin` phạm vi khoa)* | S4 / `T-35`, `T-36` | `FR-ADMIN-09`, `NFR-AUD-01` | Sprint 4 |
 
@@ -583,8 +593,9 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 | BE $\rightarrow$ FE | `chat_error` | `{ "message": "Bạn chưa tham gia phòng học này." }` | Báo lỗi validate hoặc chưa `join_room`. |
 
 #### C4. Thông báo (`Notification`) & Dashboard / `AuditLog` — Sprint 2 & 4
-1. **`GET /api/notifications?unreadOnly=false&page=1&limit=20`** $\rightarrow$ Trả `{ items: [NotificationDto], unreadCount: 3, pagination: {...} }`.
-2. **`PATCH /api/notifications/{notification_id}/read`** & **`POST /api/notifications/read-all`** $\rightarrow$ Đánh dấu đã đọc 1 hoặc toàn bộ thông báo của người dùng hiện tại.
+1. **`GET /api/notifications?is_read=false&page=1&limit=20`** *(`is_read` hoặc `isRead`; bỏ trống = tất cả; `limit` tối đa 50)* $\rightarrow$ Trả `{ items: [NotificationDto], unreadCount: 3, pagination: { page, limit, total } }`, với `NotificationDto = { notificationId, userId, title, body, linkUrl, isRead, createdAt }`.
+2. **`PATCH /api/notifications/{notification_id}/read`** & **`PATCH /api/notifications/read-all`** $\rightarrow$ Đánh dấu đã đọc 1 hoặc toàn bộ thông báo của người dùng hiện tại. `read-all` trả `{ updatedCount, unreadCount: 0 }`; thông báo không thuộc người dùng $\rightarrow$ `404 NOTIFICATION_NOT_FOUND`.
+   - **`GET /api/notifications/unread-count`** $\rightarrow$ `{ unreadCount }` (dùng cho huy hiệu chuông).
 3. **`GET /api/admin/dashboard/summary?departmentId=`** (`FR-ADMIN-08`):
    - `SchoolAdmin` xem toàn trường (hoặc lọc theo khoa); `DepartmentAdmin` tự động giới hạn trong khoa được giao (`AC-10`).
    - **Response `data`:**
@@ -642,8 +653,8 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
 | `GET` | `/api/study-groups/{group_id}/meetings/active` | Group Member (`Active`) | S3 / `T-29`, `T-30` | `FR-CALL-01..03`, `AC-12` | Sprint 3 |
 | `POST` | `/api/study-groups/{group_id}/meetings` | Group Member (`Active`) | S3 / `T-29`, `T-30` | `FR-CALL-01..04`, `BR-16` | Sprint 3 |
 | `POST` | `/api/study-groups/{group_id}/meetings/{meeting_id}/end` | Meeting Creator / Group `Leader` | S3 / `T-29`, `T-30` | `FR-CALL-02..03` | Sprint 3 |
-| `POST` | `/api/internal/cron/expire-waitlist-invites` | `SchoolAdmin` / Cron Secret Header | S2 / `T-17` | `FR-JOIN-09`, `BR-08`, `OPEN-02` | Sprint 2 |
-| `POST` | `/api/internal/cron/check-inactive-groups` | `SchoolAdmin` / Cron Secret Header | S4 / `T-33` | `FR-LIFE-02..05`, `BR-12`, `OPEN-11` | Sprint 4 |
+| `POST` | `/api/internal/cron/expire-waitlist-invites` | `SchoolAdmin` (Bearer JWT) | S2 / `T-19` | `FR-JOIN-09`, `BR-08`, `OPEN-02` | Sprint 2 |
+| `POST` | `/api/internal/cron/check-inactive-groups` | `SchoolAdmin` (Bearer JWT) | S4 / `T-33` | `FR-LIFE-02..05`, `BR-12`, `OPEN-11` | Sprint 4 |
 
 ---
 
@@ -732,9 +743,9 @@ Mọi HTTP Response từ Backend **bắt buộc** bọc trong cấu trúc Envelo
    - `POST /api/study-groups/{group_id}/meetings/{meeting_id}/end` $\rightarrow$ Kết thúc phiên họp (`status = 'Ended', ended_at = NOW()`).
 
 #### D4. Tiến trình Tự động Định thời (Cron Jobs & Endpoint Kích hoạt Kiểm thử QA)
-Để `TV-10` (QA Lead) kiểm chứng trực tiếp `AC-05` (Waitlist 24h) và `AC-09` (Không hoạt động 14+7 ngày) trong buổi bảo vệ đồ án mà không phải chờ đồng hồ trôi 21 ngày thực tế, Squad 5 cung cấp cả Background Scheduler lẫn 2 API kích hoạt có bảo vệ quyền `SchoolAdmin` (hoặc header `X-Cron-Secret`):
+Để `TV-10` (QA Lead) kiểm chứng trực tiếp `AC-05` (Waitlist 24h) và `AC-09` (Không hoạt động 14+7 ngày) trong buổi bảo vệ đồ án mà không phải chờ đồng hồ trôi 21 ngày thực tế, Squad 5 cung cấp cả Background Scheduler lẫn 2 API kích hoạt có bảo vệ quyền `SchoolAdmin` (Bearer JWT, `403` nếu không đủ quyền):
 1. **`POST /api/internal/cron/expire-waitlist-invites`** (`OPEN-02`)
-   - Quét các bản ghi `join_requests` có `status = 'Waitlisted' AND offer_expires_at <= NOW()` $\rightarrow$ chuyển sang `'Expired'`, tự động mời người kế tiếp trong hàng đợi (`+24h`); nếu hết người chờ thì đổi phòng từ `'Full'` về `'Active'`. Trả thống kê `{ expiredCount, newlyInvitedCount, reopenedGroupsCount }`.
+   - Quét các bản ghi `join_requests` có `status = 'Waitlisted' AND offer_expires_at <= NOW()` $\rightarrow$ chuyển sang `'Expired'`, tự động mời người kế tiếp trong hàng đợi (`+24h`); nếu hết người chờ thì đổi phòng từ `'Full'` về `'Active'`. Dùng chung advisory lock với tiến trình quét nền (mặc định 60 giây, cấu hình `WAITLIST_CRON_ENABLED` / `WAITLIST_CRON_INTERVAL_SECONDS`). Trả thống kê `{ expiredCount, newlyInvitedCount, reopenedGroupsCount, failedGroupCount }`; nếu worker khác đang giữ khóa thì trả `200` kèm `skippedLock: 1` và không quét lượt đó.
 2. **`POST /api/internal/cron/check-inactive-groups`** (`BR-12`, `OPEN-11`, `AC-09`)
    - Quét các phòng `'Active'` / `'Full'`:
      - Nếu `NOW() - last_activity_at >= 14 days` và `inactivity_warned_at IS NULL` $\rightarrow$ đặt `inactivity_warned_at = NOW()`, gửi `Notification` cảnh báo cho cả nhóm.
@@ -754,7 +765,9 @@ Frontend dựa vào trường `errorCode` trong JSON lỗi để xử lý điề
 | `400` | `OTP_INVALID` / `OTP_EXPIRED` | Mã OTP sai hoặc đã quá 5 phút (hiện nút Gửi lại mã). |
 | `400` | `PURPOSE_COMMITMENT_REQUIRED` / `PURPOSE_NOT_COMMITTED` | Chưa tích ô cam kết sử dụng phòng học đúng mục đích. |
 | `400` | `INVALID_FILE_TYPE` / `INVALID_FILE_SIGNATURE` | Định dạng tệp không nằm trong whitelist (`jpg/jpeg/png/webp/pdf/docx`) hoặc magic bytes không khớp đuôi tệp (`upload_security.py`). |
-| `400` | `REJECTION_REASON_REQUIRED` / `REASON_REQUIRED` | Admin từ chối duyệt / khóa phòng / khóa tài khoản nhưng để trống lý do. |
+| `400` | `REJECTION_REASON_REQUIRED` / `REASON_REQUIRED` | Admin từ chối duyệt / khóa phòng nhưng để trống lý do. |
+| `400` | `LOCK_REASON_REQUIRED` | SchoolAdmin khóa tạm thời / vô hiệu hóa tài khoản nhưng để trống lý do. |
+| `400` | `DEPARTMENT_REQUIRED` / `DEPARTMENT_NOT_FOUND` | Gán `DepartmentAdmin` thiếu khoa, hoặc mã khoa không tồn tại. |
 | `400` | `SELF_REVIEW_FORBIDDEN` | Thành viên tự gửi đánh giá đóng góp cho chính mình. |
 | `400` | `WAITLIST_OFFER_EXPIRED` | Đã quá thời hạn giữ chỗ 24 giờ từ danh sách chờ. |
 | `401` | `UNAUTHORIZED` / `INVALID_TOKEN` / `TOKEN_EXPIRED` | Chưa đăng nhập hoặc JWT hết hạn $\rightarrow$ FE gọi `clearAuthSession()` và chuyển về `/login`. |

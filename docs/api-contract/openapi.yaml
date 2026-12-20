@@ -211,6 +211,18 @@ paths:
           in: query
           schema:
             $ref: '#/components/schemas/AccountStatus'
+        - name: department_id
+          in: query
+          description: Lọc theo Khoa (chấp nhận cả `department_id` và `departmentId`; nếu truyền cả hai thì phải trùng nhau, nếu không trả 400 INVALID_REQUEST)
+          schema:
+            type: string
+            format: uuid
+        - name: departmentId
+          in: query
+          description: Bí danh camelCase của `department_id`
+          schema:
+            type: string
+            format: uuid
         - $ref: '#/components/parameters/PageParam'
         - $ref: '#/components/parameters/LimitParam'
       responses:
@@ -222,6 +234,81 @@ paths:
                 $ref: '#/components/schemas/SimpleSuccessEnvelope'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+
+  /api/admin/users/staff:
+    post:
+      tags: [Squad 2 - Auth & Account Admin]
+      summary: Tạo tài khoản Admin khoa / Moderator và gán phạm vi (SchoolAdmin — FR-ADMIN-01)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, full_name, password, role]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  description: Phải thuộc domain email được trường cho phép
+                full_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 150
+                  description: Chấp nhận cả `full_name` và `fullName`
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 72
+                  description: Tối đa 72 byte UTF-8
+                role:
+                  $ref: '#/components/schemas/AssignableStaffRole'
+                department_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  description: Chấp nhận cả `department_ids` và `departmentIds`. Bắt buộc ít nhất 1 khoa khi role = DepartmentAdmin
+                assigned_category:
+                  type: string
+                  maxLength: 100
+                  nullable: true
+                  description: Chấp nhận cả `assigned_category` và `assignedCategory`. Chỉ áp dụng cho Moderator
+      responses:
+        '201':
+          description: Tạo tài khoản quản trị thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleSuccessEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+
+  /api/admin/users/{user_id}:
+    get:
+      tags: [Squad 2 - Auth & Account Admin]
+      summary: Chi tiết tài khoản kèm các bản ghi phân quyền (SchoolAdmin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdParam'
+      responses:
+        '200':
+          description: Thông tin chi tiết tài khoản
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleSuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
   /api/admin/users/{user_id}/status:
     patch:
@@ -237,13 +324,17 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status, reason]
+              required: [status]
               properties:
                 status:
-                  $ref: '#/components/schemas/AccountStatus'
+                  type: string
+                  enum: [Active, Temporarily Suspended, Disabled]
+                  description: Không nhận `Pending Verification`
                 reason:
                   type: string
-                  minLength: 5
+                  maxLength: 1000
+                  nullable: true
+                  description: Bắt buộc khi khóa hoặc vô hiệu hóa (thiếu → 400 LOCK_REASON_REQUIRED); tùy chọn khi mở khóa. Chấp nhận bí danh `note`
                   example: Vi phạm quy chế chia sẻ tài liệu không phù hợp.
       responses:
         '200':
@@ -258,9 +349,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
 
   /api/admin/users/{user_id}/roles:
-    post:
+    put:
       tags: [Squad 2 - Auth & Account Admin]
-      summary: Gán vai trò & phạm vi Khoa/Hàng đợi cho Admin khoa hoặc Moderator (FR-ADMIN-01)
+      summary: Gán / cập nhật vai trò & phạm vi Khoa/Hàng đợi cho Admin khoa hoặc Moderator (FR-ADMIN-01)
       security:
         - BearerAuth: []
       parameters:
@@ -274,17 +365,26 @@ paths:
               required: [role]
               properties:
                 role:
-                  $ref: '#/components/schemas/SystemRoleType'
-                departmentId:
+                  $ref: '#/components/schemas/AssignableStaffRole'
+                department_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  description: Chấp nhận cả `department_ids` và `departmentIds`. Bắt buộc ít nhất 1 khoa khi role = DepartmentAdmin (thiếu → 400 DEPARTMENT_REQUIRED; khoa không tồn tại → 400 DEPARTMENT_NOT_FOUND)
+                assigned_category:
                   type: string
-                  format: uuid
+                  maxLength: 100
                   nullable: true
-                assignedCategory:
+                  description: Chấp nhận cả `assigned_category` và `assignedCategory`. Chỉ áp dụng cho Moderator
+                reason:
                   type: string
+                  maxLength: 1000
                   nullable: true
+                  description: Chấp nhận bí danh `note`
       responses:
-        '201':
-          description: Gán vai trò thành công
+        '200':
+          description: Cập nhật phân công vai trò thành công (trả về tài khoản đã cập nhật)
           content:
             application/json:
               schema:
@@ -573,6 +673,42 @@ paths:
                 $ref: '#/components/schemas/SimpleSuccessEnvelope'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+
+  /api/study-groups/{group_id}/join:
+    post:
+      tags: [Squad 3 - Study Groups & Waitlist]
+      summary: Xin gia nhập phòng — endpoint tương đương `/join-requests`, trả thêm trường `result` (FR-JOIN-03..08)
+      description: |
+        Dùng chung nghiệp vụ với `POST /join-requests` (kiểm tra < 10 nhóm, sĩ số, mã mời). Khác biệt ở response `data`:
+        `result` (`Joined` | `Pending` | `Waitlisted`), `joinOutcome` (`JOINED_IMMEDIATELY` | `PENDING_APPROVAL` | `WAITLISTED`)
+        và `waitlistPosition` (số thứ tự khi vào hàng chờ, ngược lại `null`). Luôn trả HTTP `201`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/GroupIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                inviteCode:
+                  type: string
+                  maxLength: 50
+                  nullable: true
+                  description: Chấp nhận cả `inviteCode` và `invite_code`
+      responses:
+        '201':
+          description: Đã xử lý yêu cầu (Joined / Pending / Waitlisted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleSuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
 
   /api/study-groups/{group_id}/join-requests:
     get:
@@ -1305,16 +1441,21 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - name: unreadOnly
+        - name: is_read
           in: query
+          description: Lọc theo trạng thái đọc (`false` = chỉ chưa đọc, `true` = chỉ đã đọc, bỏ trống = tất cả). Chấp nhận cả `is_read` và `isRead`; nếu truyền cả hai mà khác nhau → 400 INVALID_REQUEST
           schema:
             type: boolean
-            default: false
+        - name: isRead
+          in: query
+          description: Bí danh camelCase của `is_read`
+          schema:
+            type: boolean
         - $ref: '#/components/parameters/PageParam'
         - $ref: '#/components/parameters/LimitParam'
       responses:
         '200':
-          description: Danh sách thông báo
+          description: 'Danh sách thông báo — data: { items: [{ notificationId, userId, title, body, linkUrl, isRead, createdAt }], unreadCount, pagination: { page, limit, total } }'
           content:
             application/json:
               schema:
@@ -1341,15 +1482,29 @@ paths:
               schema:
                 $ref: '#/components/schemas/SimpleSuccessEnvelope'
 
+  /api/notifications/unread-count:
+    get:
+      tags: [Squad 4 - Chat, Notifications & Analytics]
+      summary: Số lượng thông báo chưa đọc của người dùng hiện tại (huy hiệu chuông)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: 'data: { unreadCount }'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleSuccessEnvelope'
+
   /api/notifications/read-all:
-    post:
+    patch:
       tags: [Squad 4 - Chat, Notifications & Analytics]
       summary: Đánh dấu đã đọc tất cả thông báo
       security:
         - BearerAuth: []
       responses:
         '200':
-          description: Đã đọc toàn bộ thông báo
+          description: 'Đã đọc toàn bộ thông báo — data: { updatedCount, unreadCount: 0 }'
           content:
             application/json:
               schema:
@@ -1902,15 +2057,45 @@ paths:
     post:
       tags: [Squad 5 - Moderation, Schedule, Meetings & Cron]
       summary: "[Cron / QA Trigger] Quét hết hạn giữ chỗ Waitlist 24h & tự động mời người kế tiếp (OPEN-02)"
+      description: |
+        Chỉ `SchoolAdmin` (Bearer JWT). Dùng chung advisory lock với tiến trình quét nền (mặc định 60 giây).
+        Nếu một worker khác đang chạy, trả `200` với `data.skippedLock = 1` và không quét lượt này.
       security:
         - BearerAuth: []
       responses:
         '200':
-          description: Thống kê số lời mời hết hạn & số lời mời mới được phát đi
+          description: Thống kê lượt quét Waitlist
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SimpleSuccessEnvelope'
+                type: object
+                required: [success, message, data]
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  data:
+                    type: object
+                    required: [expiredCount, newlyInvitedCount, reopenedGroupsCount, failedGroupCount]
+                    properties:
+                      expiredCount:
+                        type: integer
+                        description: Số lời mời giữ chỗ quá 24h đã chuyển sang Expired
+                      newlyInvitedCount:
+                        type: integer
+                        description: Số người kế tiếp được mời giữ chỗ 24h
+                      reopenedGroupsCount:
+                        type: integer
+                        description: Số phòng được mở lại (Full → Active) vì hết người chờ
+                      failedGroupCount:
+                        type: integer
+                        description: Số phòng xử lý lỗi (không chặn các phòng còn lại)
+                      skippedLock:
+                        type: integer
+                        description: Chỉ xuất hiện (=1) khi worker khác đang giữ khóa quét
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
 
   /api/internal/cron/check-inactive-groups:
     post:
@@ -2043,6 +2228,9 @@ components:
     SystemRoleType:
       type: string
       enum: [Student, Moderator, DepartmentAdmin, SchoolAdmin]
+    AssignableStaffRole:
+      type: string
+      enum: [DepartmentAdmin, Moderator]
     GroupPrivacyType:
       type: string
       enum: [Public, Private]

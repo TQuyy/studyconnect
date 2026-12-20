@@ -384,7 +384,7 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/admin/users?q=&role=Student&status=Active&page=1&limit=20",
+                  "raw": "{{baseUrl}}/api/admin/users?q=&role=Student&status=Active&page=1&limit=20&department_id=",
                   "host": [
                     "{{baseUrl}}"
                   ],
@@ -413,6 +413,11 @@
                     {
                       "key": "limit",
                       "value": "20"
+                    },
+                    {
+                      "key": "department_id",
+                      "value": "",
+                      "disabled": true
                     }
                   ]
                 },
@@ -463,7 +468,7 @@
             {
               "name": "Gán Vai trò Admin Khoa / Moderator (FR-ADMIN-01)",
               "request": {
-                "method": "POST",
+                "method": "PUT",
                 "header": [
                   {
                     "key": "Accept",
@@ -487,16 +492,81 @@
                     "roles"
                   ]
                 },
-                "description": "Phân công vai trò và phạm vi Khoa cho DepartmentAdmin hoặc Moderator.",
+                "description": "Phân công vai trò và phạm vi Khoa cho DepartmentAdmin hoặc Moderator (role chỉ nhận DepartmentAdmin / Moderator; DepartmentAdmin bắt buộc có ít nhất 1 khoa trong department_ids).",
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"role\": \"DepartmentAdmin\",\n  \"departmentId\": \"{{departmentId}}\",\n  \"assignedCategory\": null\n}",
+                  "raw": "{\n  \"role\": \"DepartmentAdmin\",\n  \"department_ids\": [\"{{departmentId}}\"],\n  \"assigned_category\": null,\n  \"reason\": \"Phân công Admin khoa\"\n}",
                   "options": {
                     "raw": {
                       "language": "json"
                     }
                   }
                 }
+              },
+              "response": []
+            },
+            {
+              "name": "Tạo Tài khoản Admin Khoa / Moderator (FR-ADMIN-01)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/admin/users/staff",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "admin",
+                    "users",
+                    "staff"
+                  ]
+                },
+                "description": "SchoolAdmin tạo tài khoản quản trị mới và gán phạm vi. Email phải thuộc domain trường.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"email\": \"admin.khoa@hcmus.edu.vn\",\n  \"full_name\": \"Nguyễn Văn Quản Trị\",\n  \"password\": \"Passw0rd!123\",\n  \"role\": \"DepartmentAdmin\",\n  \"department_ids\": [\"{{departmentId}}\"],\n  \"assigned_category\": null\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Chi tiết Tài khoản (SchoolAdmin)",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/admin/users/{{targetUserId}}",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "admin",
+                    "users",
+                    "{{targetUserId}}"
+                  ]
+                },
+                "description": "Xem chi tiết một tài khoản kèm các bản ghi phân quyền."
               },
               "response": []
             },
@@ -944,6 +1014,45 @@
                   ]
                 },
                 "description": "Tự động duyệt có điều kiện nếu requireApproval=false; ngược lại tạo yêu cầu Pending.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"inviteCode\": \"CTDL2026\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "response": []
+            },
+            {
+              "name": "Tham gia Phòng — endpoint /join (result, joinOutcome, waitlistPosition)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/study-groups/{{groupId}}/join",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "study-groups",
+                    "{{groupId}}",
+                    "join"
+                  ]
+                },
+                "description": "Tương đương /join-requests; luôn trả 201 với data.result = Joined | Pending | Waitlisted.",
                 "body": {
                   "mode": "raw",
                   "raw": "{\n  \"inviteCode\": \"CTDL2026\"\n}",
@@ -1950,7 +2059,7 @@
                   }
                 ],
                 "url": {
-                  "raw": "{{baseUrl}}/api/notifications?unreadOnly=false&page=1&limit=20",
+                  "raw": "{{baseUrl}}/api/notifications?is_read=false&page=1&limit=20",
                   "host": [
                     "{{baseUrl}}"
                   ],
@@ -1960,7 +2069,7 @@
                   ],
                   "query": [
                     {
-                      "key": "unreadOnly",
+                      "key": "is_read",
                       "value": "false"
                     },
                     {
@@ -1973,7 +2082,7 @@
                     }
                   ]
                 },
-                "description": "Lấy danh sách thông báo kèm số lượng thông báo chưa đọc."
+                "description": "Lấy danh sách thông báo kèm số lượng chưa đọc. Lọc bằng is_read (hoặc isRead); bỏ trống để lấy tất cả."
               },
               "response": []
             },
@@ -2004,9 +2113,34 @@
               "response": []
             },
             {
+              "name": "Số lượng Thông báo Chưa Đọc",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/notifications/unread-count",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "notifications",
+                    "unread-count"
+                  ]
+                },
+                "description": "Trả { unreadCount } cho huy hiệu chuông thông báo."
+              },
+              "response": []
+            },
+            {
               "name": "Đánh dấu Đã Đọc Tất cả Thông báo",
               "request": {
-                "method": "POST",
+                "method": "PATCH",
                 "header": [
                   {
                     "key": "Accept",
@@ -2864,7 +2998,7 @@
                     "expire-waitlist-invites"
                   ]
                 },
-                "description": "Chuyển các lời mời quá 24h sang Expired và tự động mời người tiếp theo trong Waitlist."
+                "description": "Chỉ SchoolAdmin (Bearer JWT). Chuyển các lời mời quá 24h sang Expired và mời người tiếp theo. Trả { expiredCount, newlyInvitedCount, reopenedGroupsCount, failedGroupCount }, kèm skippedLock: 1 nếu worker khác đang quét."
               },
               "response": []
             },
