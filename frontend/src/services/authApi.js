@@ -1,6 +1,12 @@
 const DEFAULT_API_BASE_URL = 'http://localhost:8000'
 const DEFAULT_ALLOWED_DOMAINS = ['student.hcmus.edu.vn', 'hcmus.edu.vn']
 
+// Chế độ giả lập: VITE_USE_MOCK_API=true -> không gọi Backend, mã OTP luôn là 123456.
+// Tiện cho thành viên FE chạy thử khi chưa bật Backend/DB.
+export const USE_MOCK_API =
+  String(import.meta.env.VITE_USE_MOCK_API || '').toLowerCase() === 'true'
+export const MOCK_OTP_CODE = '123456'
+
 export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL
 ).replace(/\/+$/, '')
@@ -13,7 +19,7 @@ export const ALLOWED_EMAIL_DOMAINS = (
   .filter(Boolean)
 
 // Khớp cấu hình mặc định trong backend/.env.example
-export const OTP_TTL_SECONDS = 5 * 60
+export const OTP_TTL_SECONDS = 2 * 60
 export const OTP_RESEND_COOLDOWN_SECONDS = 60
 export const OTP_MAX_ATTEMPTS = 5
 
@@ -30,6 +36,8 @@ export class ApiError extends Error {
     this.errorCode = errorCode
   }
 }
+
+const mockDelay = (ms = 450) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function requestJson(path, { method = 'GET', body, headers = {} } = {}) {
   const url = `${API_BASE_URL}${path}`
@@ -145,14 +153,20 @@ export async function registerUser({
 
   // TODO: Khi Backend bổ sung student_id và faculty vào RegisterRequest (OPEN-10),
   // thêm 2 trường đó trực tiếp vào payload gửi lên API.
-  const result = await requestJson('/api/auth/register', {
-    method: 'POST',
-    body: {
-      email: normalizedEmail,
-      full_name: trimmedName,
-      password,
-    },
-  })
+  const result = USE_MOCK_API
+    ? await mockDelay().then(() => ({
+        success: true,
+        message: `Đăng ký thành công (giả lập). Mã OTP là ${MOCK_OTP_CODE}.`,
+        data: { email: normalizedEmail, status: 'Pending Verification' },
+      }))
+    : await requestJson('/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: normalizedEmail,
+          full_name: trimmedName,
+          password,
+        },
+      })
 
   saveDraftStudentProfile(normalizedEmail, {
     fullName: trimmedName,
@@ -170,6 +184,22 @@ export async function registerUser({
  * { email, otp }
  */
 export async function verifyOtp({ email, otp }) {
+  if (USE_MOCK_API) {
+    await mockDelay()
+    if (otp.trim() !== MOCK_OTP_CODE) {
+      throw new ApiError(`Mã OTP không đúng (chế độ giả lập: ${MOCK_OTP_CODE}).`, {
+        status: 400,
+        errorCode: 'INVALID_OTP',
+      })
+    }
+    savePendingOtpEmail('')
+    return {
+      success: true,
+      message: 'Xác thực email thành công (giả lập).',
+      data: { email: email.trim().toLowerCase(), status: 'Active' },
+    }
+  }
+
   const result = await requestJson('/api/auth/verify-otp', {
     method: 'POST',
     body: {
@@ -188,6 +218,14 @@ export async function verifyOtp({ email, otp }) {
  * { email }
  */
 export async function resendOtp({ email }) {
+  if (USE_MOCK_API) {
+    await mockDelay(300)
+    return {
+      success: true,
+      message: `Đã gửi lại mã (giả lập: ${MOCK_OTP_CODE}).`,
+      data: { email: email.trim().toLowerCase() },
+    }
+  }
   return requestJson('/api/auth/resend-otp', {
     method: 'POST',
     body: {

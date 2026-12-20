@@ -13,8 +13,10 @@ from app.config.db import check_database_connection, create_pool
 from app.config.env import settings
 from app.middlewares.error_handler import register_error_handlers
 from app.modules.admin_groups.controller import router as admin_groups_router
+from app.modules.admin_users.routes import router as admin_users_router
 from app.modules.auth.routes import router as auth_router
 from app.modules.chat.socket_service import sio
+from app.modules.group_members.routes import router as group_members_router
 from app.modules.notifications.controller import router as notifications_router
 from app.modules.storage.routes import router as storage_router
 from app.modules.students.routes import router as students_router
@@ -104,10 +106,12 @@ fastapi_app.add_middleware(
 register_error_handlers(fastapi_app)
 fastapi_app.include_router(auth_router, prefix="/api/auth")
 fastapi_app.include_router(admin_groups_router, prefix="/api/admin/study-groups")
+fastapi_app.include_router(admin_users_router, prefix="/api/admin/users")
 fastapi_app.include_router(notifications_router, prefix="/api/notifications")
 fastapi_app.include_router(storage_router, prefix="/api/upload")
 fastapi_app.include_router(students_router, prefix="/api/students")
 fastapi_app.include_router(study_groups_router, prefix="/api/study-groups")
+fastapi_app.include_router(group_members_router, prefix="/api/study-groups")
 
 
 @fastapi_app.get("/health")
