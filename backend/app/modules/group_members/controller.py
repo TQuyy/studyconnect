@@ -2,6 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, status
+from fastapi.concurrency import run_in_threadpool
 from psycopg_pool import ConnectionPool
 
 from app.config.db import get_db_pool
@@ -9,8 +10,11 @@ from app.modules.auth.dependencies import get_current_user
 from app.modules.chat.socket_service import evict_user_from_room
 from app.modules.group_members import service
 from app.modules.group_members.schemas import (
+    LeaveGroupInput,
     LeaveGroupRequest,
+    TransferLeadershipInput,
     TransferLeadershipRequest,
+    UpdateMemberRoleInput,
     UpdateMemberRoleRequest,
 )
 
@@ -41,10 +45,12 @@ def update_member_role(
 ) -> dict[str, object]:
     data = service.update_member_role(
         pool,
-        group_id,
-        UUID(str(current_user["id"])),
-        user_id,
-        payload.group_role,
+        UpdateMemberRoleInput(
+            group_id=group_id,
+            actor_id=UUID(str(current_user["id"])),
+            target_user_id=user_id,
+            new_role=payload.group_role,
+        ),
     )
     action_label = (
         "Bổ nhiệm Phó nhóm"
@@ -67,9 +73,11 @@ def transfer_leadership(
 ) -> dict[str, object]:
     data = service.transfer_leadership(
         pool,
-        group_id,
-        UUID(str(current_user["id"])),
-        payload.new_leader_id,
+        TransferLeadershipInput(
+            group_id=group_id,
+            actor_id=UUID(str(current_user["id"])),
+            new_leader_id=payload.new_leader_id,
+        ),
     )
     return {
         "success": True,
@@ -87,7 +95,12 @@ async def leave_study_group(
 ) -> dict[str, object]:
     actor_id = UUID(str(current_user["id"]))
     successor_id = payload.successor_id if payload is not None else None
-    data = service.leave_group(pool, group_id, actor_id, successor_id)
+    leave_input = LeaveGroupInput(
+        group_id=group_id,
+        actor_id=actor_id,
+        successor_id=successor_id,
+    )
+    data = await run_in_threadpool(service.leave_group, pool, leave_input)
     await evict_user_from_room(str(group_id), str(actor_id))
     return {
         "success": True,

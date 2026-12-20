@@ -1,3 +1,5 @@
+import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -15,12 +17,31 @@ os.environ.setdefault(
     "test-jwt-secret-key-at-least-32-chars-for-tv07",
 )
 
+from fastapi.concurrency import run_in_threadpool as real_run_in_threadpool
 from fastapi.testclient import TestClient
+import jwt
+from socketio.exceptions import ConnectionRefusedError
 
 from app.config.db import get_db_pool
+from app.config.env import settings
 from app.main import fastapi_app
 from app.modules.auth.dependencies import get_current_user
 from app.modules.chat import socket_service
+
+
+def _sign_jwt(user_id: UUID, email: str, role: str = "Student") -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "email": email,
+            "role": role,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=30)).timestamp()),
+        },
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
 
 
 class _FakeResult:
@@ -32,14 +53,6 @@ class _FakeResult:
 
     def fetchall(self) -> list[tuple[object, ...]]:
         return list(self._rows)
-
-
-class _FakeTransaction:
-    def __enter__(self) -> "_FakeTransaction":
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        return None
 
 
 class _InMemoryState:
@@ -61,6 +74,24 @@ class _InMemoryState:
         self.executed_sql: list[str] = []
 
 
+class _FakeTransaction:
+    """Hỗ trợ rollback state thật khi có exception xảy ra trong transaction."""
+
+    def __init__(self, state: _InMemoryState) -> None:
+        self._state = state
+        self._snapshot: dict[str, object] | None = None
+
+    def __enter__(self) -> "_FakeTransaction":
+        self._snapshot = copy.deepcopy(self._state.__dict__)
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is not None and self._snapshot is not None:
+            self._state.__dict__.clear()
+            self._state.__dict__.update(self._snapshot)
+        return None
+
+
 class _FakeConnection:
     def __init__(self, state: _InMemoryState) -> None:
         self.state = state
@@ -72,7 +103,7 @@ class _FakeConnection:
         return None
 
     def transaction(self) -> _FakeTransaction:
-        return _FakeTransaction()
+        return _FakeTransaction(self.state)
 
     def execute(self, query: str, params: object = None) -> _FakeResult:
         sql = " ".join(query.split())
@@ -109,6 +140,41 @@ class _FakeConnection:
             )
             return _FakeResult()
 
+        if "SELECT user_id, email, full_name, status::text FROM users WHERE user_id = %s" in sql:
+            user = self.state.users.get(args[0])
+            if user is None:
+                return _FakeResult([])
+            return _FakeResult(
+                [(args[0], user.get("email", f"{args[0]}@student.hcmus.edu.vn"), user["full_name"], user.get("status", "Active"))]
+            )
+
+        if "SELECT role::text, department_id FROM user_role_assignments WHERE user_id = %s" in sql:
+            role_rank = {"SchoolAdmin": 1, "DepartmentAdmin": 2, "Moderator": 3, "Student": 4}
+            matched = [item for item in self.state.role_assignments if item["user_id"] == args[0]]
+            matched.sort(key=lambda item: role_rank.get(str(item["role"]), 9))
+            if not matched:
+                return _FakeResult([])
+            return _FakeResult([(matched[0]["role"], matched[0]["department_id"])])
+
+        if "SELECT department_id FROM student_profiles WHERE user_id = %s" in sql:
+            user = self.state.users.get(args[0])
+            return _FakeResult([(user.get("department_id"),)] if user else [])
+
+        if "SELECT DISTINCT ura.user_id FROM user_role_assignments ura JOIN users u" in sql:
+            dept_id = args[0]
+            admin_ids: set[UUID] = set()
+            for item in self.state.role_assignments:
+                user = self.state.users.get(item["user_id"])
+                if not user or user.get("status", "Active") != "Active":
+                    continue
+                if item["role"] == "SchoolAdmin" or (
+                    dept_id is not None
+                    and item["role"] == "DepartmentAdmin"
+                    and item["department_id"] == dept_id
+                ):
+                    admin_ids.add(item["user_id"])
+            return _FakeResult([(uid,) for uid in sorted(admin_ids, key=str)])
+
         if "SELECT group_id, name, status::text, max_members, department_id FROM study_groups" in sql:
             group = self.state.study_groups.get(args[0])
             if group is None:
@@ -133,13 +199,27 @@ class _FakeConnection:
                 [(group["group_id"], group["status"], group["department_id"])]
             )
 
-        if "FROM user_role_assignments" in sql:
+        if "FROM user_role_assignments WHERE user_id = %s AND role = 'DepartmentAdmin'" in sql:
             user_id, dept_id = args
             matched = any(
                 item["user_id"] == user_id
                 and item["role"] == "DepartmentAdmin"
                 and item["department_id"] == dept_id
                 for item in self.state.role_assignments
+            )
+            return _FakeResult([(1,)] if matched else [])
+
+        if "SELECT 1 FROM group_memberships gm JOIN users u ON u.user_id = gm.user_id JOIN study_groups sg" in sql:
+            group_id, user_id = args
+            group = self.state.study_groups.get(group_id)
+            user = self.state.users.get(user_id)
+            if not group or not user:
+                return _FakeResult([])
+            if user.get("status", "Active") != "Active" or group["status"] not in ("Active", "Full"):
+                return _FakeResult([])
+            matched = any(
+                m["group_id"] == group_id and m["user_id"] == user_id and m["is_active"] is True
+                for m in self.state.memberships
             )
             return _FakeResult([(1,)] if matched else [])
 
@@ -166,17 +246,6 @@ class _FakeConnection:
                     and member["is_active"] is True
                 ):
                     return _FakeResult([(member["membership_id"], member["group_role"])])
-            return _FakeResult([])
-
-        if "SELECT u.status::text FROM group_memberships gm JOIN users u" in sql:
-            group_id, user_id = args
-            for member in self.state.memberships:
-                if (
-                    member["group_id"] == group_id
-                    and member["user_id"] == user_id
-                    and member["is_active"] is True
-                ):
-                    return _FakeResult([(self.state.users[user_id].get("status", "Active"),)])
             return _FakeResult([])
 
         if "SELECT 1 FROM group_memberships WHERE group_id = %s AND user_id = %s AND is_active = TRUE" in sql:
@@ -235,12 +304,7 @@ class _FakeConnection:
             return _FakeResult()
 
         if "UPDATE group_memberships SET group_role =" in sql:
-            if "SET group_role = 'Member'" in sql:
-                new_role, membership_id = "Member", args[0]
-            elif "SET group_role = 'Leader'" in sql:
-                new_role, membership_id = "Leader", args[0]
-            else:
-                new_role, membership_id = str(args[0]), args[1]
+            new_role, membership_id = str(args[0]), args[1]
             for member in self.state.memberships:
                 if member["membership_id"] == membership_id:
                     member["group_role"] = new_role
@@ -289,6 +353,15 @@ class _FakeConnection:
             group = self.state.study_groups[args[0]]
             group["status"] = "Archived"
             group["archived_at"] = datetime.now(timezone.utc)
+            return _FakeResult()
+
+        if "UPDATE join_requests SET status = 'Cancelled'::join_request_status, waitlist_position = NULL, offer_expires_at = NULL" in sql:
+            group_id = args[0]
+            for req in self.state.join_requests:
+                if req["group_id"] == group_id and req["status"] in ("Pending", "Waitlisted"):
+                    req["status"] = "Cancelled"
+                    req["waitlist_position"] = None
+                    req["offer_expires_at"] = None
             return _FakeResult()
 
         if "UPDATE join_requests SET status = 'Expired'" in sql:
@@ -448,32 +521,46 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.member_old_id = uuid4()
         self.member_new_id = uuid4()
         self.outsider_id = uuid4()
+        self.moderator_id = uuid4()
         self.school_admin_id = uuid4()
+        self.inactive_school_admin_id = uuid4()
         self.dept_admin_cntt_id = uuid4()
         self.dept_admin_toan_id = uuid4()
 
         base_time = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
-        for uid, name, dept in [
-            (self.leader_id, "Trưởng Nhóm", self.dept_cntt),
-            (self.vice_old_id, "Phó Nhóm Cũ", self.dept_cntt),
-            (self.vice_new_id, "Phó Nhóm Mới", self.dept_cntt),
-            (self.member_old_id, "Thành Viên Lâu Năm", self.dept_cntt),
-            (self.member_new_id, "Thành Viên Mới", self.dept_cntt),
-            (self.outsider_id, "Người Ngoài", self.dept_toan),
-            (self.school_admin_id, "Admin Trường", None),
-            (self.dept_admin_cntt_id, "Admin Khoa CNTT", self.dept_cntt),
-            (self.dept_admin_toan_id, "Admin Khoa Toán", self.dept_toan),
+        for uid, name, dept, acc_status in [
+            (self.leader_id, "Trưởng Nhóm", self.dept_cntt, "Active"),
+            (self.vice_old_id, "Phó Nhóm Cũ", self.dept_cntt, "Active"),
+            (self.vice_new_id, "Phó Nhóm Mới", self.dept_cntt, "Active"),
+            (self.member_old_id, "Thành Viên Lâu Năm", self.dept_cntt, "Active"),
+            (self.member_new_id, "Thành Viên Mới", self.dept_cntt, "Active"),
+            (self.outsider_id, "Người Ngoài", self.dept_toan, "Active"),
+            (self.moderator_id, "Người Kiểm Duyệt", self.dept_toan, "Active"),
+            (self.school_admin_id, "Admin Trường", None, "Active"),
+            (self.inactive_school_admin_id, "Admin Trường Bị Khóa", None, "Disabled"),
+            (self.dept_admin_cntt_id, "Admin Khoa CNTT", self.dept_cntt, "Active"),
+            (self.dept_admin_toan_id, "Admin Khoa Toán", self.dept_toan, "Active"),
         ]:
             self.state.users[uid] = {
                 "full_name": name,
                 "avatar_url": None,
                 "department_id": dept,
                 "major": "Kỹ thuật Phần mềm",
-                "status": "Active",
+                "status": acc_status,
             }
 
         self.state.role_assignments.extend(
             [
+                {
+                    "user_id": self.school_admin_id,
+                    "role": "SchoolAdmin",
+                    "department_id": None,
+                },
+                {
+                    "user_id": self.inactive_school_admin_id,
+                    "role": "SchoolAdmin",
+                    "department_id": None,
+                },
                 {
                     "user_id": self.dept_admin_cntt_id,
                     "role": "DepartmentAdmin",
@@ -482,6 +569,11 @@ class TestGroupLeadershipT17(unittest.TestCase):
                 {
                     "user_id": self.dept_admin_toan_id,
                     "role": "DepartmentAdmin",
+                    "department_id": self.dept_toan,
+                },
+                {
+                    "user_id": self.moderator_id,
+                    "role": "Moderator",
                     "department_id": self.dept_toan,
                 },
             ]
@@ -562,6 +654,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
 
     def tearDown(self) -> None:
         fastapi_app.dependency_overrides.clear()
+        socket_service._room_messages.clear()
         socket_service._room_user_sids.clear()
         socket_service._sid_room_users.clear()
 
@@ -575,7 +668,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
             "status": "Active",
         }
 
-    def test_get_members_ordering_and_access_control(self) -> None:
+    def test_p1_1_get_members_ordering_and_rbac_blocks_non_member_moderator(self) -> None:
         res = self.client.get(f"/api/study-groups/{self.group_id}/members")
         self.assertEqual(res.status_code, 200)
         items = res.json()["data"]["items"]
@@ -589,6 +682,12 @@ class TestGroupLeadershipT17(unittest.TestCase):
                 str(self.member_new_id),
             ],
         )
+
+        # [P1-1] Moderator không thuộc nhóm phải bị chặn 403 NOT_GROUP_MEMBER
+        self._set_actor(self.moderator_id, "Moderator")
+        res_mod = self.client.get(f"/api/study-groups/{self.group_id}/members")
+        self.assertEqual(res_mod.status_code, 403)
+        self.assertEqual(res_mod.json()["errorCode"], "NOT_GROUP_MEMBER")
 
         self._set_actor(self.outsider_id, "Student")
         res_outsider = self.client.get(f"/api/study-groups/{self.group_id}/members")
@@ -612,7 +711,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertEqual(res_other_dept.status_code, 403)
         self.assertEqual(res_other_dept.json()["errorCode"], "DEPARTMENT_SCOPE_FORBIDDEN")
 
-        # Nếu Admin khoa khác đồng thời là thành viên đang hoạt động của nhóm thì vẫn được xem
+        # Admin khoa khác nếu là thành viên active của phòng vẫn xem được
         self.state.memberships.append(
             {
                 "membership_id": uuid4(),
@@ -629,7 +728,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
             200,
         )
 
-    def test_appoint_and_revoke_vice_leader(self) -> None:
+    def test_appoint_and_revoke_vice_leader_including_suspended_demotion(self) -> None:
         res_appoint = self.client.patch(
             f"/api/study-groups/{self.group_id}/members/{self.member_new_id}/role",
             json={"groupRole": "ViceLeader"},
@@ -637,27 +736,28 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertEqual(res_appoint.status_code, 200)
         self.assertEqual(res_appoint.json()["data"]["groupRole"], "ViceLeader")
         self.assertEqual(self.state.audit_logs[-1]["action"], "APPOINT_VICE_LEADER")
-        self.assertEqual(self.state.notifications[-1]["user_id"], self.member_new_id)
+        self.assertEqual(self.state.notifications[-1]["link_url"], f"/groups/{self.group_id}")
         self.assertTrue(
             any("SET group_role = %s::member_group_role" in q for q in self.state.executed_sql)
         )
 
-        res_revoke = self.client.patch(
+        # [P2-3] Vẫn cho phép bãi nhiệm Phó nhóm đang bị Temporarily Suspended về Member
+        self.state.users[self.member_new_id]["status"] = "Temporarily Suspended"
+        res_revoke_suspended = self.client.patch(
             f"/api/study-groups/{self.group_id}/members/{self.member_new_id}/role",
             json={"groupRole": "Member"},
         )
-        self.assertEqual(res_revoke.status_code, 200)
-        self.assertEqual(res_revoke.json()["data"]["groupRole"], "Member")
+        self.assertEqual(res_revoke_suspended.status_code, 200)
+        self.assertEqual(res_revoke_suspended.json()["data"]["groupRole"], "Member")
         self.assertEqual(self.state.audit_logs[-1]["action"], "REVOKE_VICE_LEADER")
 
-        # Chặn bổ nhiệm thành viên đang bị khóa tài khoản
-        self.state.users[self.member_new_id]["status"] = "Temporarily Suspended"
-        res_suspended = self.client.patch(
+        # Nhưng vẫn chặn bổ nhiệm thành viên đang bị khóa lên ViceLeader
+        res_appoint_suspended = self.client.patch(
             f"/api/study-groups/{self.group_id}/members/{self.member_new_id}/role",
             json={"groupRole": "ViceLeader"},
         )
-        self.assertEqual(res_suspended.status_code, 409)
-        self.assertEqual(res_suspended.json()["errorCode"], "MEMBER_ACCOUNT_INACTIVE")
+        self.assertEqual(res_appoint_suspended.status_code, 409)
+        self.assertEqual(res_appoint_suspended.json()["errorCode"], "MEMBER_ACCOUNT_INACTIVE")
         self.state.users[self.member_new_id]["status"] = "Active"
 
         res_self = self.client.patch(
@@ -720,6 +820,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertEqual(roles[self.member_old_id], "Leader")
         self.assertEqual(self.state.audit_logs[-1]["action"], "TRANSFER_LEADERSHIP")
         self.assertEqual(self.state.notifications[-1]["user_id"], self.member_old_id)
+        self.assertEqual(self.state.notifications[-1]["link_url"], f"/groups/{self.group_id}")
 
     def test_leave_leader_priority_1_designated_successor(self) -> None:
         res = self.client.post(
@@ -731,6 +832,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertEqual(data["newLeaderId"], str(self.member_new_id))
         self.assertEqual(data["successionReason"], "designated")
         self.assertEqual(self.state.audit_logs[-1]["action"], "LEADER_LEFT_SUCCESSION")
+        self.assertEqual(self.state.notifications[-1]["link_url"], f"/groups/{self.group_id}")
 
     def test_leave_leader_priority_2_earliest_vice_leader(self) -> None:
         res = self.client.post(f"/api/study-groups/{self.group_id}/leave", json={})
@@ -750,7 +852,7 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertEqual(data["newLeaderId"], str(self.member_old_id))
         self.assertEqual(data["successionReason"], "longest_member")
 
-    def test_leave_leader_invalid_successor(self) -> None:
+    def test_leave_leader_invalid_successor_rolls_back_cleanly(self) -> None:
         res_self = self.client.post(
             f"/api/study-groups/{self.group_id}/leave",
             json={"successorId": str(self.leader_id)},
@@ -772,13 +874,40 @@ class TestGroupLeadershipT17(unittest.TestCase):
         )
         self.assertEqual(res_disabled.status_code, 400)
         self.assertEqual(res_disabled.json()["errorCode"], "INVALID_SUCCESSOR")
+        # Trưởng nhóm vẫn phải còn is_active = True do lỗi xảy ra trước khi rời phòng
+        leader_row = next(m for m in self.state.memberships if m["user_id"] == self.leader_id)
+        self.assertTrue(leader_row["is_active"])
 
-    def test_leave_last_member_archives_empty_group(self) -> None:
+    def test_p1_3_leave_last_member_archives_cancels_requests_and_notifies_scoped_admins(self) -> None:
         self.state.memberships = [
-            member
-            for member in self.state.memberships
-            if member["user_id"] == self.leader_id
+            member for member in self.state.memberships if member["user_id"] == self.leader_id
         ]
+        now = datetime.now(timezone.utc)
+        self.state.join_requests.extend(
+            [
+                {
+                    "request_id": uuid4(),
+                    "group_id": self.group_id,
+                    "user_id": self.outsider_id,
+                    "status": "Pending",
+                    "waitlist_position": None,
+                    "slot_offered_at": None,
+                    "offer_expires_at": None,
+                    "created_at": now,
+                },
+                {
+                    "request_id": uuid4(),
+                    "group_id": self.group_id,
+                    "user_id": self.member_new_id,
+                    "status": "Waitlisted",
+                    "waitlist_position": 1,
+                    "slot_offered_at": now,
+                    "offer_expires_at": now + timedelta(hours=24),
+                    "created_at": now,
+                },
+            ]
+        )
+
         res = self.client.post(f"/api/study-groups/{self.group_id}/leave")
         self.assertEqual(res.status_code, 200)
         data = res.json()["data"]
@@ -788,7 +917,32 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertIsNotNone(self.state.study_groups[self.group_id]["archived_at"])
         self.assertEqual(self.state.audit_logs[-1]["action"], "GROUP_AUTO_ARCHIVED_EMPTY")
 
-    def test_leave_member_revokes_downloads_and_evicts_socket(self) -> None:
+        # Toàn bộ Pending / Waitlisted của phòng bị chuyển sang Cancelled
+        for req in self.state.join_requests:
+            self.assertEqual(req["status"], "Cancelled")
+            self.assertIsNone(req["waitlist_position"])
+            self.assertIsNone(req["offer_expires_at"])
+
+        # Chỉ SchoolAdmin Active và DepartmentAdmin Active đúng khoa CNTT nhận Notification
+        notified_users = {n["user_id"] for n in self.state.notifications}
+        self.assertEqual(notified_users, {self.school_admin_id, self.dept_admin_cntt_id})
+        self.assertNotIn(self.dept_admin_toan_id, notified_users)
+        self.assertNotIn(self.inactive_school_admin_id, notified_users)
+        for notif in self.state.notifications:
+            self.assertEqual(notif["link_url"], f"/groups/{self.group_id}")
+
+    def test_p1_4_leave_endpoint_offloads_sync_db_to_threadpool(self) -> None:
+        self._set_actor(self.member_old_id)
+        with patch(
+            "app.modules.group_members.controller.run_in_threadpool",
+            new=AsyncMock(side_effect=real_run_in_threadpool),
+        ) as mock_threadpool:
+            res = self.client.post(f"/api/study-groups/{self.group_id}/leave")
+
+        self.assertEqual(res.status_code, 200)
+        mock_threadpool.assert_awaited_once()
+
+    def test_p1_2_and_p1_5_full_socketio_jwt_join_leave_evict_and_block_rejoin(self) -> None:
         file_id = uuid4()
         self.state.group_files[file_id] = {"file_id": file_id, "group_id": self.group_id}
         self.state.file_download_requests.extend(
@@ -814,36 +968,101 @@ class TestGroupLeadershipT17(unittest.TestCase):
             ]
         )
 
-        socket_service._track_room_member(
-            str(self.group_id),
-            str(self.member_old_id),
-            "sid-leaving-member",
-        )
+        sid = "sid-member-old-real-flow"
+        sessions: dict[str, dict[str, object]] = {}
+        joined_rooms: dict[str, set[str]] = {sid: {sid}}
+        emitted: list[tuple[str, dict[str, object], dict[str, object]]] = []
+
+        async def _fake_save_session(target_sid: str, data: dict[str, object]) -> None:
+            sessions[target_sid] = dict(data)
+
+        async def _fake_get_session(target_sid: str) -> dict[str, object]:
+            return dict(sessions.get(target_sid, {}))
+
+        async def _fake_enter_room(target_sid: str, room: str) -> None:
+            joined_rooms.setdefault(target_sid, {target_sid}).add(room)
+
+        async def _fake_leave_room(target_sid: str, room: str) -> None:
+            joined_rooms.setdefault(target_sid, {target_sid}).discard(room)
+
+        def _fake_rooms(target_sid: str) -> list[str]:
+            return list(joined_rooms.get(target_sid, {target_sid}))
+
+        async def _fake_emit(event: str, data: dict[str, object], **kwargs: object) -> None:
+            emitted.append((event, data, kwargs))
+
+        token = _sign_jwt(self.member_old_id, "member_old@student.hcmus.edu.vn")
         self._set_actor(self.member_old_id)
 
         with (
-            patch.object(socket_service.sio, "leave_room", new=AsyncMock()) as mock_leave_room,
-            patch.object(socket_service.sio, "emit", new=AsyncMock()) as mock_emit,
+            patch.object(socket_service.sio, "save_session", side_effect=_fake_save_session),
+            patch.object(socket_service.sio, "get_session", side_effect=_fake_get_session),
+            patch.object(socket_service.sio, "enter_room", side_effect=_fake_enter_room),
+            patch.object(socket_service.sio, "leave_room", side_effect=_fake_leave_room),
+            patch.object(socket_service.sio, "rooms", side_effect=_fake_rooms),
+            patch.object(socket_service.sio, "emit", side_effect=_fake_emit),
         ):
+            # 1. Fail-Closed: thiếu JWT bị từ chối connect
+            with self.assertRaises(ConnectionRefusedError):
+                asyncio.run(socket_service.connect("sid-no-jwt", {}, None))
+
+            # 2. Kết nối hợp lệ qua JWT & join_room bằng chuỗi str UUID viết hoa (không gọi tắt _track_room_member)
+            asyncio.run(socket_service.connect(sid, {}, {"token": token}))
+            asyncio.run(socket_service.handle_join_room(sid, str(self.group_id).upper()))
+            self.assertIn(f"chat:{self.group_id}", joined_rooms[sid])
+
+            # 3. Gửi tin nhắn với senderId giả mạo -> server phải ghi đè bằng session user_id thật
+            asyncio.run(
+                socket_service.handle_send_message(
+                    sid,
+                    {
+                        "roomId": str(self.group_id).upper(),
+                        "senderId": str(self.leader_id),
+                        "senderName": "Kẻ Mạo Danh",
+                        "content": "Xin chào nhóm",
+                    },
+                )
+            )
+            receive_events = [e for e in emitted if e[0] == "receive_message"]
+            self.assertEqual(len(receive_events), 1)
+            self.assertEqual(receive_events[0][1]["senderId"], str(self.member_old_id))
+            self.assertEqual(receive_events[0][1]["senderName"], "Thành Viên Lâu Năm")
+
+            # 4. Rời nhóm qua HTTP POST /leave -> thu hồi tải tệp + evict socket ngay lập tức
+            emitted.clear()
             res = self.client.post(f"/api/study-groups/{self.group_id}/leave")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(self.state.file_download_requests[0]["status"], "Revoked")
+            self.assertEqual(self.state.file_download_requests[1]["status"], "Revoked")
+            self.assertEqual(self.state.file_download_requests[2]["status"], "Approved")
+            self.assertNotIn(f"chat:{self.group_id}", joined_rooms[sid])
+            revoked_events = [e for e in emitted if e[0] == "room_access_revoked"]
+            self.assertEqual(len(revoked_events), 1)
+            self.assertEqual(revoked_events[0][1]["roomId"], str(self.group_id))
 
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(self.state.file_download_requests[0]["status"], "Revoked")
-        self.assertEqual(self.state.file_download_requests[1]["status"], "Revoked")
-        self.assertEqual(self.state.file_download_requests[2]["status"], "Approved")
+            # 5. Sau khi rời nhóm: gọi lại join_room và send_message đều bị chặn
+            emitted.clear()
+            asyncio.run(socket_service.handle_join_room(sid, str(self.group_id)))
+            self.assertNotIn(f"chat:{self.group_id}", joined_rooms[sid])
+            self.assertEqual(emitted[-1][0], "chat_error")
 
-        mock_leave_room.assert_awaited_once_with(
-            "sid-leaving-member",
-            f"chat:{self.group_id}",
-        )
-        mock_emit.assert_awaited_once_with(
-            "room_access_revoked",
-            {
-                "roomId": str(self.group_id),
-                "userId": str(self.member_old_id),
-                "reason": "LEFT_GROUP",
-            },
-            to="sid-leaving-member",
+            emitted.clear()
+            asyncio.run(
+                socket_service.handle_send_message(
+                    sid,
+                    {"roomId": str(self.group_id), "content": "Thử gửi lại sau khi rời"},
+                )
+            )
+            self.assertEqual(emitted[-1][0], "chat_error")
+
+    def test_p1_2_socket_fails_closed_when_db_pool_is_none(self) -> None:
+        fastapi_app.dependency_overrides.clear()
+        fastapi_app.state.db_pool = None
+        token = _sign_jwt(self.member_old_id, "member_old@student.hcmus.edu.vn")
+        with self.assertRaises(ConnectionRefusedError):
+            asyncio.run(socket_service.connect("sid-no-db", {}, {"token": token}))
+        self.assertFalse(
+            socket_service._check_active_group_access(str(self.group_id), str(self.member_old_id))
         )
 
     def test_leave_full_group_triggers_waitlist_skips_ineligible_and_recompresses(self) -> None:
@@ -913,10 +1132,9 @@ class TestGroupLeadershipT17(unittest.TestCase):
         self.assertIsNotNone(self.state.join_requests[1]["slot_offered_at"])
         self.assertIsNotNone(self.state.join_requests[1]["offer_expires_at"])
         self.assertIsNone(self.state.join_requests[1]["waitlist_position"])
-        # Ứng viên còn lại được nén vị trí từ 3 -> 1
         self.assertEqual(self.state.join_requests[2]["waitlist_position"], 1)
+        self.assertEqual(self.state.notifications[-1]["link_url"], f"/groups/{self.group_id}")
 
-        # Trường hợp phòng Full không có hàng đợi -> mở lại Active
         self.state.join_requests.clear()
         self._set_actor(self.member_old_id)
         res_reopen = self.client.post(f"/api/study-groups/{self.group_id}/leave")

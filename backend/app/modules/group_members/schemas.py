@@ -1,4 +1,5 @@
-from typing import Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
@@ -40,3 +41,72 @@ class LeaveGroupRequest(BaseModel):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+
+@dataclass(frozen=True)
+class LockedGroup:
+    group_id: UUID
+    name: str
+    status: str
+    max_members: int
+    department_id: UUID | None
+
+
+@dataclass(frozen=True)
+class GroupSummary:
+    group_id: UUID
+    status: str
+    department_id: UUID | None
+
+
+@dataclass(frozen=True)
+class UpdateMemberRoleInput:
+    group_id: UUID
+    actor_id: UUID
+    target_user_id: UUID
+    new_role: Literal["ViceLeader", "Member"]
+
+
+@dataclass(frozen=True)
+class TransferLeadershipInput:
+    group_id: UUID
+    actor_id: UUID
+    new_leader_id: UUID
+
+
+@dataclass(frozen=True)
+class LeaveGroupInput:
+    group_id: UUID
+    actor_id: UUID
+    successor_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class AuditLogInput:
+    actor_id: UUID
+    action: str
+    entity_id: UUID
+    reason: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class NotificationInput:
+    user_id: UUID
+    title: str
+    body: str
+    link_url: str
+
+
+@dataclass(frozen=True)
+class WaitlistCheckInput:
+    group_id: UUID
+    user_id: UUID
+    account_status: str
+    max_active_groups: int
+
+
+@dataclass(frozen=True)
+class SuccessionContext:
+    leave_input: LeaveGroupInput
+    remaining_members: list[tuple[Any, ...]]
