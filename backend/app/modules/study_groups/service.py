@@ -9,8 +9,8 @@ from app.config.env import settings
 from app.exceptions import AppError
 from app.modules.study_groups.schemas import (
     CreateStudyGroupRequest,
-    JoinStudyGroupRequest,
     StudyGroupSearchParams,
+    UpdateStudyGroupRequest,
 )
 
 
@@ -25,7 +25,6 @@ def _get_int_config(connection: Any, config_key: str, default_value: int) -> int
 
 
 def _escape_like(value: str) -> str:
-    # Escape ký tự đặc biệt của LIKE/ILIKE để người dùng gõ % hoặc _ được hiểu là ký tự thường
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
@@ -40,8 +39,6 @@ def _hash_invite_code(invite_code: str | None) -> str | None:
 
 
 def _ensure_creator_eligible(connection: Any, user_id: UUID) -> None:
-    # [AC-02] Chỉ tài khoản đã xác thực OTP và đang Active mới được tạo phòng
-    # FOR UPDATE khóa dòng user để các request tạo phòng đồng thời phải chạy tuần tự (chống vượt BR-03)
     user_row = connection.execute(
         "SELECT status FROM users WHERE user_id = %s FOR UPDATE",
         (user_id,),
@@ -55,7 +52,7 @@ def _ensure_creator_eligible(connection: Any, user_id: UUID) -> None:
             "Tài khoản chưa kích hoạt hoặc đang bị khóa, không thể tạo phòng.",
         )
 
-    # [BR-03, AC-03] Tối đa 10 nhóm đang hoạt động hoặc đang chờ duyệt (Pending Approval/Active/Full/Locked)
+    # [BR-03, AC-03] Tối đa 10 nhóm đang hoạt động hoặc đang chờ duyệt
     max_groups = _get_int_config(connection, "max_active_groups_per_student", 10)
     active_count = connection.execute(
         """
@@ -117,7 +114,6 @@ def create_study_group(
     user_id: UUID,
     payload: CreateStudyGroupRequest,
 ) -> dict[str, Any]:
-    # [FR-GROUP-02] Người tạo bắt buộc phải xác nhận cam kết sử dụng đúng mục đích
     if not payload.purpose_committed:
         raise AppError(
             400,
@@ -125,21 +121,17 @@ def create_study_group(
             "Bạn phải xác nhận cam kết sử dụng phòng học đúng mục đích.",
         )
 
-    # Phòng Public đã bị schema xóa invite_code nên hàm này trả về None, không tốn chi phí bcrypt
     invite_code_hash = _hash_invite_code(payload.invite_code)
-
     with pool.connection() as connection:
         with connection.transaction():
             _ensure_creator_eligible(connection, user_id)
             _validate_department(connection, payload.department_id)
 
-            # Kẹp giá trị cấu hình trong [2, 5] để không vi phạm CHECK constraint của DB
             default_waitlist = max(
                 2, min(5, _get_int_config(connection, "default_waitlist_limit", 5))
             )
             waitlist_limit = payload.waitlist_limit or default_waitlist
 
-            # [BR-04, BR-05, FR-GROUP-03] Mọi phòng do sinh viên tạo mặc định là Pending Approval
             group_row = connection.execute(
                 """
                 INSERT INTO study_groups (
@@ -176,7 +168,6 @@ def create_study_group(
             ).fetchone()
             group_id = group_row[0]
 
-            # [BR-06] Người tạo phòng mặc định là Trưởng nhóm (Leader)
             connection.execute(
                 """
                 INSERT INTO group_memberships (group_id, user_id, group_role, is_active)
@@ -184,18 +175,12 @@ def create_study_group(
                 """,
                 (group_id, user_id),
             )
-
-            # [BR-17, FR-GROUP-12] Ghi nhật ký hệ thống sự kiện tạo yêu cầu mở phòng
             connection.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
                 VALUES (%s, 'GROUP_CREATE_REQUESTED', 'study_group', %s, %s)
                 """,
-                (
-                    user_id,
-                    group_id,
-                    Jsonb({"name": payload.name, "privacy": payload.privacy}),
-                ),
+                (user_id, group_id, Jsonb({"name": payload.name, "privacy": payload.privacy})),
             )
 
     return {
@@ -213,8 +198,6 @@ def search_study_groups(
     pool: ConnectionPool,
     filters: StudyGroupSearchParams,
 ) -> dict[str, Any]:
-    # [AC-04, BR-07] Tìm kiếm công khai chỉ hiện phòng Active; ẩn Pending Approval và Full
-    # Các chuỗi tìm kiếm đã được schema strip; chuỗi rỗng đã thành None nên không tạo điều kiện lọc
     conditions = ["sg.status = 'Active'"]
     params: list[Any] = []
 
@@ -269,11 +252,46 @@ def search_study_groups(
 
     return {
         "items": [_serialize_group_row(row) for row in rows],
-        "pagination": {
-            "page": filters.page,
-            "limit": filters.limit,
-            "total": total,
-        },
+        "pagination": {"page": filters.page, "limit": filters.limit, "total": total},
+    }
+
+
+def _load_viewer_context(
+    connection: Any,
+    group_id: UUID,
+    viewer_id: UUID,
+) -> dict[str, Any]:
+    member_row = connection.execute(
+        """
+        SELECT group_role::text
+        FROM group_memberships
+        WHERE group_id = %s AND user_id = %s AND is_active = TRUE
+        """,
+        (group_id, viewer_id),
+    ).fetchone()
+    req_row = connection.execute(
+        """
+        SELECT status::text, waitlist_position, slot_offered_at, offer_expires_at
+        FROM join_requests
+        WHERE group_id = %s
+          AND user_id = %s
+          AND (
+              status = 'Pending'
+              OR (status = 'Waitlisted' AND (offer_expires_at IS NULL OR offer_expires_at > NOW()))
+          )
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        (group_id, viewer_id),
+    ).fetchone()
+    is_invited = bool(req_row and req_row[2] is not None and req_row[3] is not None)
+    return {
+        "isMember": member_row is not None,
+        "groupRole": member_row[0] if member_row else None,
+        "joinRequestStatus": req_row[0] if req_row else None,
+        "waitlistPosition": req_row[1] if req_row else None,
+        "isInvited": is_invited,
+        "offerExpiresAt": req_row[3].isoformat() if (req_row and req_row[3]) else None,
     }
 
 
@@ -300,17 +318,168 @@ def get_study_group_by_id(
             """,
             (group_id,),
         ).fetchone()
+        if row is None:
+            raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
 
-    if row is None:
-        raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+        group_status, created_by = row[14], row[16]
+        if group_status not in ("Active", "Full") and viewer_id != created_by:
+            raise AppError(403, "GROUP_NOT_ACCESSIBLE", "Phòng học chưa được phê duyệt hoặc đã bị khóa/lưu trữ.")
 
-    group_status = row[14]
-    created_by = row[16]
-    # [AC-04, OPEN-03] Chỉ mở qua link trực tiếp khi Active hoặc Full; phòng chưa duyệt chỉ người tạo xem được
-    if group_status not in ("Active", "Full") and viewer_id != created_by:
-        raise AppError(403, "GROUP_NOT_ACCESSIBLE", "Phòng học chưa được phê duyệt hoặc đã bị khóa/lưu trữ.")
+        # [P1-3, P2-1] Đếm waitlist còn hiệu lực (loại trừ suất giữ chỗ 24h đã quá hạn)
+        waitlist_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM join_requests
+            WHERE group_id = %s
+              AND status = 'Waitlisted'
+              AND (offer_expires_at IS NULL OR offer_expires_at > NOW())
+            """,
+            (group_id,),
+        ).fetchone()[0]
+        viewer_context = _load_viewer_context(connection, group_id, viewer_id) if viewer_id else None
 
-    return _serialize_group_row(row)
+    result = _serialize_group_row(row)
+    result["waitlistCount"] = waitlist_count
+    if viewer_context is not None:
+        result["viewerContext"] = viewer_context
+    return result
+
+
+def get_my_study_groups(pool: ConnectionPool, user_id: UUID) -> dict[str, Any]:
+    with pool.connection() as connection:
+        max_groups = _get_int_config(connection, "max_active_groups_per_student", 10)
+        joined_rows = connection.execute(
+            """
+            SELECT
+                sg.group_id, sg.name, sg.subject_name, sg.group_type,
+                sg.privacy, sg.status::text, sg.max_members, sg.require_approval,
+                gm.group_role::text,
+                (SELECT COUNT(*) FROM group_memberships m WHERE m.group_id = sg.group_id AND m.is_active = TRUE)
+            FROM group_memberships gm
+            JOIN study_groups sg ON sg.group_id = gm.group_id
+            WHERE gm.user_id = %s AND gm.is_active = TRUE
+            ORDER BY gm.joined_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+        created_rows = connection.execute(
+            """
+            SELECT group_id, name, status::text, rejection_reason, created_at
+            FROM study_groups
+            WHERE created_by = %s AND status IN ('Pending Approval', 'Rejected')
+            ORDER BY created_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+
+    active_count = sum(
+        1 for r in joined_rows if r[5] in ("Pending Approval", "Active", "Full", "Locked")
+    )
+    return {
+        "activeGroupCount": active_count,
+        "maxActiveGroups": max_groups,
+        "joinedGroups": [
+            {
+                "groupId": str(r[0]),
+                "name": r[1],
+                "subjectName": r[2],
+                "groupType": r[3],
+                "privacy": r[4],
+                "status": r[5],
+                "maxMembers": r[6],
+                "requireApproval": r[7],
+                "groupRole": r[8],
+                "currentMembers": r[9],
+            }
+            for r in joined_rows
+        ],
+        "pendingOrRejectedCreated": [
+            {
+                "groupId": str(r[0]),
+                "name": r[1],
+                "status": r[2],
+                "rejectionReason": r[3],
+                "createdAt": r[4].isoformat(),
+            }
+            for r in created_rows
+        ],
+    }
+
+
+def update_study_group_settings(
+    pool: ConnectionPool,
+    user_id: UUID,
+    group_id: UUID,
+    payload: UpdateStudyGroupRequest,
+) -> dict[str, Any]:
+    # [P1-1, BR-09, FR-GROUP-06] Chỉ Leader được cập nhật thông tin và bật/tắt chế độ duyệt
+    fields_set = payload.model_fields_set
+    if not fields_set:
+        raise AppError(400, "NO_FIELDS_TO_UPDATE", "Không có trường nào cần cập nhật.")
+
+    invite_hash = _hash_invite_code(payload.invite_code) if "invite_code" in fields_set else None
+    with pool.connection() as connection:
+        with connection.transaction():
+            group_row = connection.execute(
+                "SELECT status::text, privacy::text FROM study_groups WHERE group_id = %s FOR UPDATE",
+                (group_id,),
+            ).fetchone()
+            if group_row is None:
+                raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+            if group_row[0] not in ("Active", "Full"):
+                raise AppError(403, "GROUP_NOT_ACCESSIBLE", "Phòng học hiện không ở trạng thái cho phép chỉnh sửa.")
+
+            role_row = connection.execute(
+                "SELECT group_role::text, is_active FROM group_memberships WHERE group_id = %s AND user_id = %s",
+                (group_id, user_id),
+            ).fetchone()
+            if role_row is None or not role_row[1] or role_row[0] != "Leader":
+                raise AppError(403, "GROUP_ROLE_FORBIDDEN", "Chỉ Trưởng nhóm mới có quyền cấu hình phòng học.")
+            if "invite_code" in fields_set and payload.invite_code is not None and group_row[1] != "Private":
+                raise AppError(400, "PUBLIC_GROUP_NO_INVITE_CODE", "Phòng Công khai không sử dụng mã mời.")
+
+            updates, params = ["updated_at = NOW()"], []
+            if "description" in fields_set:
+                updates.append("description = %s")
+                params.append(payload.description)
+            if "purpose" in fields_set and payload.purpose is not None:
+                updates.append("purpose = %s")
+                params.append(payload.purpose)
+            if "require_approval" in fields_set and payload.require_approval is not None:
+                updates.append("require_approval = %s")
+                params.append(payload.require_approval)
+            if "invite_code" in fields_set:
+                updates.append("invite_code_hash = %s")
+                params.append(invite_hash)
+            if "expires_at" in fields_set:
+                updates.append("expires_at = %s")
+                params.append(payload.expires_at)
+
+            updated = connection.execute(
+                f"""
+                UPDATE study_groups
+                SET {', '.join(updates)}
+                WHERE group_id = %s
+                RETURNING group_id, description, purpose, require_approval, expires_at, status::text
+                """,
+                [*params, group_id],
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+                VALUES (%s, 'UPDATE_GROUP_SETTINGS', 'study_group', %s, %s)
+                """,
+                (user_id, group_id, Jsonb({"updatedFields": sorted(fields_set)})),
+            )
+
+    return {
+        "groupId": str(updated[0]),
+        "description": updated[1],
+        "purpose": updated[2],
+        "requireApproval": updated[3],
+        "expiresAt": updated[4].isoformat() if updated[4] else None,
+        "status": updated[5],
+    }
 
 
 def list_departments(pool: ConnectionPool) -> list[dict[str, str]]:
@@ -318,280 +487,4 @@ def list_departments(pool: ConnectionPool) -> list[dict[str, str]]:
         rows = connection.execute(
             "SELECT department_id, code, name FROM departments ORDER BY name ASC"
         ).fetchall()
-    return [
-        {"departmentId": str(row[0]), "code": row[1], "name": row[2]}
-        for row in rows
-    ]
-
-
-def _lock_active_user(connection: Any, user_id: UUID) -> None:
-    # Khóa dòng user: các request tham gia/tạo phòng của cùng một người phải chạy tuần tự (chống vượt BR-03)
-    user_row = connection.execute(
-        "SELECT status FROM users WHERE user_id = %s FOR UPDATE",
-        (user_id,),
-    ).fetchone()
-    if user_row is None:
-        raise AppError(404, "USER_NOT_FOUND", "Không tìm thấy tài khoản người dùng.")
-    if user_row[0] != "Active":
-        raise AppError(
-            403,
-            "ACCOUNT_NOT_ACTIVE",
-            "Tài khoản chưa kích hoạt hoặc đang bị khóa, không thể tham gia phòng.",
-        )
-
-
-def _ensure_join_quota(connection: Any, user_id: UUID) -> None:
-    # [BR-03] Chặn nhóm thứ 11: tối đa 10 nhóm (Pending Approval/Active/Full/Locked)
-    max_groups = _get_int_config(connection, "max_active_groups_per_student", 10)
-    active_count = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM group_memberships gm
-        JOIN study_groups sg ON sg.group_id = gm.group_id
-        WHERE gm.user_id = %s
-          AND gm.is_active = TRUE
-          AND sg.status IN ('Pending Approval', 'Active', 'Full', 'Locked')
-        """,
-        (user_id,),
-    ).fetchone()[0]
-    if active_count >= max_groups:
-        raise AppError(
-            409,
-            "MAX_GROUPS_REACHED",
-            f"Bạn đã đạt giới hạn tối đa {max_groups} nhóm, không thể tham gia thêm.",
-        )
-
-
-def _log_group_event(
-    connection: Any,
-    user_id: UUID,
-    group_id: UUID,
-    action: str,
-    metadata: dict[str, Any],
-) -> None:
-    # [BR-17] Ghi nhật ký các sự kiện tham gia phòng
-    connection.execute(
-        """
-        INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
-        VALUES (%s, %s, 'study_group', %s, %s)
-        """,
-        (user_id, action, group_id, Jsonb(metadata)),
-    )
-
-
-def _load_joinable_group(connection: Any, group_id: UUID) -> tuple[Any, ...]:
-    # Khóa dòng phòng để nhiều người bấm tham gia cùng lúc không vượt sức chứa hay hàng chờ
-    group = connection.execute(
-        """
-        SELECT status, privacy, invite_code_hash, max_members, waitlist_limit, require_approval
-        FROM study_groups
-        WHERE group_id = %s
-        FOR UPDATE
-        """,
-        (group_id,),
-    ).fetchone()
-    # Phòng chờ duyệt / bị từ chối không lộ ra ngoài
-    if group is None or group[0] in ("Pending Approval", "Rejected"):
-        raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
-    if group[0] not in ("Active", "Full"):
-        raise AppError(409, "GROUP_NOT_JOINABLE", "Phòng học hiện không nhận thành viên mới.")
-    return group
-
-
-def _ensure_no_open_request(connection: Any, group_id: UUID, user_id: UUID) -> None:
-    open_request = connection.execute(
-        """
-        SELECT status FROM join_requests
-        WHERE group_id = %s AND user_id = %s AND status IN ('Pending', 'Waitlisted')
-        """,
-        (group_id, user_id),
-    ).fetchone()
-    if open_request is None:
-        return
-    if open_request[0] == "Pending":
-        raise AppError(409, "JOIN_REQUEST_EXISTS", "Bạn đã gửi yêu cầu tham gia phòng này rồi.")
-    raise AppError(409, "JOIN_REQUEST_EXISTS", "Bạn đang nằm trong danh sách chờ của phòng này.")
-
-
-def _ensure_invite_code_valid(
-    privacy: str,
-    invite_code: str | None,
-    invite_code_hash: str | None,
-) -> None:
-    # Chỉ phòng Private mới cần mã mời
-    if privacy != "Private":
-        return
-    code_ok = bool(
-        invite_code
-        and invite_code_hash
-        and bcrypt.checkpw(invite_code.encode("utf-8"), invite_code_hash.encode("utf-8"))
-    )
-    if not code_ok:
-        raise AppError(403, "INVALID_INVITE_CODE", "Mã mời không đúng.")
-
-
-def _join_waitlist(
-    connection: Any,
-    user_id: UUID,
-    group_id: UUID,
-    group_status: str,
-    waitlist_limit: int,
-) -> dict[str, Any]:
-    # [BR-07] Phòng đầy: ẩn khỏi tìm kiếm và mở danh sách chờ (tối đa waitlist_limit người)
-    if group_status != "Full":
-        connection.execute(
-            "UPDATE study_groups SET status = 'Full', updated_at = NOW() WHERE group_id = %s",
-            (group_id,),
-        )
-    waitlist_count, last_position = connection.execute(
-        """
-        SELECT COUNT(*), COALESCE(MAX(waitlist_position), 0)
-        FROM join_requests
-        WHERE group_id = %s AND status = 'Waitlisted'
-        """,
-        (group_id,),
-    ).fetchone()
-    if waitlist_count >= waitlist_limit:
-        raise AppError(
-            409,
-            "WAITLIST_FULL",
-            f"Phòng đã đầy và danh sách chờ đã đủ {waitlist_limit} người.",
-        )
-    position = last_position + 1
-    request_id = connection.execute(
-        """
-        INSERT INTO join_requests (group_id, user_id, status, waitlist_position)
-        VALUES (%s, %s, 'Waitlisted', %s)
-        RETURNING request_id
-        """,
-        (group_id, user_id, position),
-    ).fetchone()[0]
-    _log_group_event(connection, user_id, group_id, "GROUP_WAITLISTED", {"waitlistPosition": position})
-    return {
-        "result": "Waitlisted",
-        "groupId": str(group_id),
-        "requestId": str(request_id),
-        "waitlistPosition": position,
-        "groupStatus": "Full",
-    }
-
-
-def _submit_join_request(
-    connection: Any,
-    user_id: UUID,
-    group_id: UUID,
-    group_status: str,
-) -> dict[str, Any]:
-    # Phòng bật duyệt: tạo yêu cầu Pending chờ Trưởng/Phó nhóm xử lý
-    request_id = connection.execute(
-        """
-        INSERT INTO join_requests (group_id, user_id, status)
-        VALUES (%s, %s, 'Pending')
-        RETURNING request_id
-        """,
-        (group_id, user_id),
-    ).fetchone()[0]
-    _log_group_event(connection, user_id, group_id, "GROUP_JOIN_REQUESTED", {})
-    return {
-        "result": "Pending",
-        "groupId": str(group_id),
-        "requestId": str(request_id),
-        "waitlistPosition": None,
-        "groupStatus": group_status,
-    }
-
-
-def _join_group_directly(
-    connection: Any,
-    user_id: UUID,
-    group_id: UUID,
-    old_membership_id: Any,
-    current_members: int,
-    max_members: int,
-) -> dict[str, Any]:
-    # Phòng không bật duyệt: vào thẳng nhóm
-    if old_membership_id is not None:
-        # Từng rời nhóm: kích hoạt lại bản ghi cũ (bảng có ràng buộc duy nhất group_id + user_id)
-        connection.execute(
-            """
-            UPDATE group_memberships
-            SET is_active = TRUE, group_role = 'Member', joined_at = NOW(), left_at = NULL
-            WHERE membership_id = %s
-            """,
-            (old_membership_id,),
-        )
-    else:
-        connection.execute(
-            """
-            INSERT INTO group_memberships (group_id, user_id, group_role, is_active)
-            VALUES (%s, %s, 'Member', TRUE)
-            """,
-            (group_id, user_id),
-        )
-    # Đủ sĩ số thì phòng chuyển Full (ẩn khỏi tìm kiếm)
-    new_status = "Full" if current_members + 1 >= max_members else "Active"
-    connection.execute(
-        """
-        UPDATE study_groups
-        SET status = %s, last_activity_at = NOW(), updated_at = NOW()
-        WHERE group_id = %s
-        """,
-        (new_status, group_id),
-    )
-    _log_group_event(connection, user_id, group_id, "GROUP_JOINED", {"groupStatus": new_status})
-    return {
-        "result": "Joined",
-        "groupId": str(group_id),
-        "requestId": None,
-        "waitlistPosition": None,
-        "groupStatus": new_status,
-    }
-
-
-def join_study_group(
-    pool: ConnectionPool,
-    user_id: UUID,
-    group_id: UUID,
-    payload: JoinStudyGroupRequest,
-) -> dict[str, Any]:
-    # [FR-GROUP-08] Tham gia phòng: vào thẳng / chờ duyệt / vào danh sách chờ khi phòng đầy
-    with pool.connection() as connection:
-        with connection.transaction():
-            _lock_active_user(connection, user_id)
-            (
-                group_status,
-                privacy,
-                invite_code_hash,
-                max_members,
-                waitlist_limit,
-                require_approval,
-            ) = _load_joinable_group(connection, group_id)
-
-            membership = connection.execute(
-                "SELECT membership_id, is_active FROM group_memberships WHERE group_id = %s AND user_id = %s",
-                (group_id, user_id),
-            ).fetchone()
-            if membership is not None and membership[1]:
-                raise AppError(409, "ALREADY_MEMBER", "Bạn đã là thành viên của phòng này.")
-
-            _ensure_no_open_request(connection, group_id, user_id)
-            _ensure_invite_code_valid(privacy, payload.invite_code, invite_code_hash)
-            _ensure_join_quota(connection, user_id)
-
-            current_members = connection.execute(
-                "SELECT COUNT(*) FROM group_memberships WHERE group_id = %s AND is_active = TRUE",
-                (group_id,),
-            ).fetchone()[0]
-
-            if group_status == "Full" or current_members >= max_members:
-                return _join_waitlist(connection, user_id, group_id, group_status, waitlist_limit)
-            if require_approval:
-                return _submit_join_request(connection, user_id, group_id, group_status)
-            return _join_group_directly(
-                connection,
-                user_id,
-                group_id,
-                membership[0] if membership is not None else None,
-                current_members,
-                max_members,
-            )
+    return [{"departmentId": str(row[0]), "code": row[1], "name": row[2]} for row in rows]
