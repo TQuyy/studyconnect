@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 import logging
 
 from psycopg_pool import ConnectionPool
@@ -35,6 +36,9 @@ def run_waitlist_cron_once(
                 lock_conn.commit()
             except Exception:
                 logger.warning("Không thể giải phóng advisory lock waitlist cron.", exc_info=True)
+                # Đóng hẳn connection lỗi để PostgreSQL tự thu hồi advisory lock mức phiên
+                with suppress(Exception):
+                    lock_conn.close()
 
 
 async def run_waitlist_cron_loop(
