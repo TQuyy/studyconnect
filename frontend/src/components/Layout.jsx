@@ -1,6 +1,7 @@
 import {
   BookOpen,
   ClipboardCheck,
+  HeartHandshake,
   KeyRound,
   LogIn,
   Menu,
@@ -18,6 +19,7 @@ import { getAuthSession } from '../services/authApi'
 const workspaceNavItems = [
   { to: '/rooms', label: 'Khám phá phòng', icon: Search, end: true },
   { to: '/rooms/create', label: 'Tạo phòng', icon: Plus, end: false },
+  { to: '/contributions', label: 'Đánh giá đóng góp', icon: HeartHandshake, end: false },
 ]
 
 const authNavItems = [
@@ -45,6 +47,7 @@ const adminNavItems = [
 const ROUTE_BREADCRUMBS = {
   '/rooms': 'Cộng đồng  /  Phòng học',
   '/rooms/create': 'Cộng đồng  /  Phòng học',
+  '/contributions': 'Nhóm học  /  Đánh giá đóng góp',
   '/login': 'Tài khoản  /  Đăng nhập',
   '/register': 'Tài khoản  /  Đăng ký',
   '/verify-otp': 'Tài khoản  /  Xác thực OTP',
