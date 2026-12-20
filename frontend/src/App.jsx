@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import Layout from './components/Layout'
 import { ThemeProvider } from './context/ThemeContext'
+import ContributionPage from './pages/ContributionPage'
 import CreateRoomPage from './pages/CreateRoomPage'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
@@ -18,6 +19,8 @@ export default function App() {
             <Route path="/" element={<Navigate to="/rooms" replace />} />
             <Route path="/rooms" element={<RoomsPage />} />
             <Route path="/rooms/create" element={<CreateRoomPage />} />
+            <Route path="/rooms/:roomId/contributions" element={<ContributionPage />} />
+            <Route path="/contributions" element={<ContributionPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/verify-otp" element={<VerifyOtpPage />} />
