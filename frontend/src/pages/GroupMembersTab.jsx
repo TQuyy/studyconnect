@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchGroupMembers,
+  fetchJoinRequests,
   GROUP_ROLES,
   leaveGroup,
   processJoinRequest,
@@ -23,23 +24,36 @@ function getErrorText(err, fallback) {
 
 // NFR-SEC-04 / FR-PROFILE-03: Chỉ hiển thị email/MSSV nếu API trả về rõ ràng.
 function renderProtectedContact(member) {
-  const hasEmail =
+  const email =
     Object.prototype.hasOwnProperty.call(member, "email") &&
-    typeof member.email === "string" &&
-    member.email.trim() !== "";
-  const hasStudentCode =
+    typeof member.email === "string"
+      ? member.email.trim()
+      : "";
+  const studentCode =
     Object.prototype.hasOwnProperty.call(member, "studentCode") &&
-    typeof member.studentCode === "string" &&
-    member.studentCode.trim() !== "";
+    typeof member.studentCode === "string"
+      ? member.studentCode.trim()
+      : Object.prototype.hasOwnProperty.call(member, "student_code") &&
+          typeof member.student_code === "string"
+        ? member.student_code.trim()
+        : "";
 
   const parts = [];
-  if (hasStudentCode) parts.push(member.studentCode.trim());
-  if (hasEmail) parts.push(member.email.trim());
+  if (studentCode) parts.push(studentCode);
+  if (email) parts.push(email);
 
   if (parts.length === 0) {
     return <span className="italic ulc-text-muted">Đã ẩn thông tin liên hệ</span>;
   }
   return <span>{parts.join(" · ")}</span>;
+}
+
+function normalizeRequestsPayload(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.items)) return payload.items;
+  if (Array.isArray(payload?.joinRequests)) return payload.joinRequests;
+  if (Array.isArray(payload?.join_requests)) return payload.join_requests;
+  return [];
 }
 
 export default function GroupMembersTab({ groupId, onLeftGroup }) {
@@ -59,7 +73,6 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     myRole === GROUP_ROLES.LEADER || myRole === GROUP_ROLES.VICE_LEADER;
   const isLeader = myRole === GROUP_ROLES.LEADER;
 
-  // silent = true giúp duyệt/từ chối không nháy cả tab sang Loading và giữ nguyên banner.
   const loadMembers = useCallback(
     async ({ silent = false } = {}) => {
       loadControllerRef.current?.abort();
@@ -72,17 +85,37 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
       }
 
       try {
-        const data = await fetchGroupMembers(groupId, controller.signal);
+        const membersData = await fetchGroupMembers(groupId, controller.signal);
         if (controller.signal.aborted) return;
 
-        const nextMembers = Array.isArray(data?.members) ? data.members : [];
-        const nextRequests = Array.isArray(data?.joinRequests)
-          ? data.joinRequests
-          : Array.isArray(data?.join_requests)
-            ? data.join_requests
+        const nextMembers = Array.isArray(membersData)
+          ? membersData
+          : Array.isArray(membersData?.members)
+            ? membersData.members
             : [];
 
-        setMyRole(data?.myRole || data?.my_role || GROUP_ROLES.MEMBER);
+        const nextRole =
+          membersData?.myRole ||
+          membersData?.my_role ||
+          membersData?.groupRole ||
+          GROUP_ROLES.MEMBER;
+
+        let nextRequests = normalizeRequestsPayload(membersData);
+        if (
+          nextRole === GROUP_ROLES.LEADER ||
+          nextRole === GROUP_ROLES.VICE_LEADER
+        ) {
+          try {
+            const reqData = await fetchJoinRequests(groupId, controller.signal);
+            if (!controller.signal.aborted) {
+              nextRequests = normalizeRequestsPayload(reqData);
+            }
+          } catch (reqErr) {
+            if (reqErr?.name === "AbortError") return;
+          }
+        }
+
+        setMyRole(nextRole);
         setMembers(nextMembers);
         setJoinRequests(nextRequests);
 
@@ -112,7 +145,6 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     };
   }, [loadMembers]);
 
-  // FR-MEMBER-02: Duyệt / từ chối yêu cầu xin vào nhóm (mượt mà, giữ banner).
   const handleRequestAction = async (requestId, action) => {
     setBusyId(requestId);
     try {
@@ -136,25 +168,29 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     }
   };
 
-  // FR-MEMBER-03: Bổ nhiệm / gỡ Phó nhóm.
   const handleToggleDeputy = async (member) => {
+    const memberId = member.userId || member.user_id || member.id;
     const nextRole =
       member.role === GROUP_ROLES.VICE_LEADER
         ? GROUP_ROLES.MEMBER
         : GROUP_ROLES.VICE_LEADER;
 
-    setBusyId(member.userId);
+    setBusyId(memberId);
     try {
-      await updateMemberRole(groupId, member.userId, nextRole);
+      await updateMemberRole(groupId, memberId, nextRole);
       setMembers((prev) =>
-        prev.map((m) => (m.userId === member.userId ? { ...m, role: nextRole } : m))
+        prev.map((m) =>
+          (m.userId || m.user_id || m.id) === memberId
+            ? { ...m, role: nextRole }
+            : m
+        )
       );
       setBanner({
         type: "success",
         message:
           nextRole === GROUP_ROLES.VICE_LEADER
-            ? `Đã bổ nhiệm ${member.fullName} làm Phó nhóm.`
-            : `Đã gỡ quyền Phó nhóm của ${member.fullName}.`,
+            ? `Đã bổ nhiệm ${member.fullName || member.full_name} làm Phó nhóm.`
+            : `Đã gỡ quyền Phó nhóm của ${member.fullName || member.full_name}.`,
       });
     } catch (err) {
       setBanner({
@@ -166,19 +202,17 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     }
   };
 
-  // FR-MEMBER-03: Chuyển quyền Trưởng nhóm.
   const handleTransferLeader = async (member) => {
-    const ok = window.confirm(
-      `Chuyển quyền Trưởng nhóm cho ${member.fullName}?`
-    );
-    if (!ok) return;
+    const memberId = member.userId || member.user_id || member.id;
+    const memberName = member.fullName || member.full_name || "thành viên này";
+    if (!window.confirm(`Chuyển quyền Trưởng nhóm cho ${memberName}?`)) return;
 
-    setBusyId(member.userId);
+    setBusyId(memberId);
     try {
-      await transferLeadership(groupId, member.userId);
+      await transferLeadership(groupId, memberId);
       setBanner({
         type: "success",
-        message: `Đã chuyển quyền Trưởng nhóm cho ${member.fullName}.`,
+        message: `Đã chuyển quyền Trưởng nhóm cho ${memberName}.`,
       });
       await loadMembers({ silent: true });
     } catch (err) {
@@ -191,7 +225,6 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     }
   };
 
-  // FR-MEMBER-03 / BR-10 / AC-07: Cho phép Trưởng nhóm rời nhóm, backend tự kế nhiệm.
   const handleLeaveGroup = async () => {
     const confirmText = isLeader
       ? "Bạn đang là Trưởng nhóm. Rời nhóm sẽ để hệ thống tự động kế nhiệm theo quy định. Tiếp tục?"
@@ -284,7 +317,9 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
                   className="p-4 flex items-center justify-between gap-4 flex-wrap"
                 >
                   <div>
-                    <p className="text-sm font-medium">{req.fullName}</p>
+                    <p className="text-sm font-medium">
+                      {req.fullName || req.full_name}
+                    </p>
                     <p className="text-xs ulc-text-muted">
                       {renderProtectedContact(req)}
                     </p>
@@ -332,47 +367,53 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
         </div>
 
         <div className="ulc-list divide-y">
-          {members.map((member) => (
-            <div
-              key={member.userId}
-              className="p-4 flex items-center justify-between gap-4 flex-wrap"
-            >
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">{member.fullName}</span>
-                  <span className="ulc-badge text-xs px-2 py-0.5">
-                    {ROLE_LABELS[member.role] || member.role}
-                  </span>
+          {members.map((member) => {
+            const memberId = member.userId || member.user_id || member.id;
+            const memberRole = member.role || member.groupRole || member.group_role;
+            return (
+              <div
+                key={memberId}
+                className="p-4 flex items-center justify-between gap-4 flex-wrap"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">
+                      {member.fullName || member.full_name}
+                    </span>
+                    <span className="ulc-badge text-xs px-2 py-0.5">
+                      {ROLE_LABELS[memberRole] || memberRole}
+                    </span>
+                  </div>
+                  <p className="text-xs ulc-text-muted">
+                    {renderProtectedContact(member)}
+                  </p>
                 </div>
-                <p className="text-xs ulc-text-muted">
-                  {renderProtectedContact(member)}
-                </p>
-              </div>
 
-              {isLeader && member.role !== GROUP_ROLES.LEADER && (
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={busyId === member.userId}
-                    onClick={() => handleToggleDeputy(member)}
-                    className="ulc-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
-                  >
-                    {member.role === GROUP_ROLES.VICE_LEADER
-                      ? "Gỡ Phó nhóm"
-                      : "Bổ nhiệm Phó nhóm"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === member.userId}
-                    onClick={() => handleTransferLeader(member)}
-                    className="ulc-btn-primary px-3 py-1.5 text-xs disabled:opacity-50"
-                  >
-                    Chuyển Trưởng nhóm
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
+                {isLeader && memberRole !== GROUP_ROLES.LEADER && (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busyId === memberId}
+                      onClick={() => handleToggleDeputy(member)}
+                      className="ulc-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      {memberRole === GROUP_ROLES.VICE_LEADER
+                        ? "Gỡ Phó nhóm"
+                        : "Bổ nhiệm Phó nhóm"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === memberId}
+                      onClick={() => handleTransferLeader(member)}
+                      className="ulc-btn-primary px-3 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      Chuyển Trưởng nhóm
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>
