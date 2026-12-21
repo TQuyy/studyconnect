@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 import uuid
 
+import anyio
 from fastapi.concurrency import run_in_threadpool
 import jwt
 from psycopg_pool import ConnectionPool
@@ -183,6 +184,93 @@ def _save_message_to_memory(room_id: str, message: dict[str, object]) -> None:
     history.append(message)
     if len(history) > MAX_HISTORY_PER_ROOM:
         history.pop(0)
+
+
+def purge_message_from_memory(
+    message_id: str,
+    room_id: str | None = None,
+) -> list[str]:
+    """Xóa tin nhắn đã bị ẩn/kiểm duyệt khỏi bộ nhớ tạm LRU để không phát lại cho người vào sau."""
+    cleaned_msg_id = _normalize_uuid(message_id)
+    if not cleaned_msg_id:
+        return []
+
+    cleaned_room_id = _normalize_uuid(room_id) if room_id else ""
+    affected_rooms: list[str] = []
+    candidate_rooms = (
+        [cleaned_room_id]
+        if cleaned_room_id and cleaned_room_id in _room_messages
+        else list(_room_messages.keys())
+    )
+    for r_id in candidate_rooms:
+        history = _room_messages.get(r_id)
+        if not history:
+            continue
+        filtered = [
+            msg
+            for msg in history
+            if _normalize_uuid(msg.get("messageId")) != cleaned_msg_id
+        ]
+        if len(filtered) != len(history):
+            _room_messages[r_id] = filtered
+            affected_rooms.append(r_id)
+
+    if cleaned_room_id and cleaned_room_id not in affected_rooms:
+        if any(r == cleaned_room_id for r, _ in _room_user_sids):
+            affected_rooms.append(cleaned_room_id)
+    return affected_rooms
+
+
+async def notify_message_moderated(room_id: str, message_id: str) -> bool:
+    """Phát sự kiện thu hồi tin nhắn vi phạm nếu phòng hiện đang có kết nối socket mở."""
+    cleaned_room_id = _normalize_uuid(room_id)
+    cleaned_msg_id = _normalize_uuid(message_id)
+    if not cleaned_room_id or not cleaned_msg_id:
+        return False
+    if not any(r == cleaned_room_id for r, _ in _room_user_sids):
+        return False
+
+    await sio.emit(
+        "message_deleted",
+        {
+            "roomId": cleaned_room_id,
+            "messageId": cleaned_msg_id,
+            "reason": "MODERATED",
+        },
+        room=_room_key(cleaned_room_id),
+    )
+    return True
+
+
+def purge_and_notify_moderated_message(
+    message_id: str,
+    room_id: str | None = None,
+) -> bool:
+    """Dọn cache RAM đồng bộ và phát sự kiện thu hồi trên phòng đang mở socket."""
+    affected_rooms = purge_message_from_memory(message_id, room_id)
+    cleaned_msg_id = _normalize_uuid(message_id)
+    if not cleaned_msg_id:
+        return False
+
+    for target_room in affected_rooms:
+        if not any(r == target_room for r, _ in _room_user_sids):
+            continue
+        try:
+            anyio.from_thread.run(
+                notify_message_moderated,
+                target_room,
+                cleaned_msg_id,
+            )
+        except RuntimeError:
+            # Khi gọi trực tiếp ngoài AnyIO worker thread, cache RAM vẫn đã được xóa sạch
+            pass
+        except Exception:
+            logger.exception(
+                "Không thể phát sự kiện thu hồi tin nhắn %s tại phòng %s",
+                cleaned_msg_id,
+                target_room,
+            )
+    return bool(affected_rooms)
 
 
 def _validate_message_fields(

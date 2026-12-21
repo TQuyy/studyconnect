@@ -43,3 +43,19 @@ Xem chi tiết đặc tả & mẫu JSON tại `docs/api-t13.md`:
 - `POST /api/admin/users/staff` — Tạo mới tài khoản `DepartmentAdmin` / `Moderator` ở trạng thái `Active` kèm phạm vi phân công.
 - `PUT /api/admin/users/{user_id}/roles` — Gán hoặc cập nhật phạm vi `DepartmentAdmin` / `Moderator` cho tài khoản đã có.
 - `DELETE /api/admin/users/{user_id}/roles/{assignment_id}` — Thu hồi một phân công vai trò/phạm vi cụ thể.
+
+### Reports & Moderation Escalation (T-33)
+- `POST /api/reports` — Người dùng `Active` gửi báo cáo vi phạm (`User`, `Message`, `File`, `Group`, `Review`), tự động gắn `department_id` của đối tượng.
+- `GET /api/reports/me` — Danh sách báo cáo do người dùng hiện tại đã gửi.
+- `GET /api/moderation/reports` — Hàng đợi kiểm duyệt (`Moderator`, `DepartmentAdmin`, `SchoolAdmin`), tự động lọc theo phạm vi Khoa / `assigned_category`.
+- `GET /api/moderation/reports/{report_id}` — Chi tiết báo cáo kèm `evidenceSnapshot` (gồm cả nội dung đã soft-delete `FR-CHAT-05` và log điểm gốc `FR-RATE-06`) & lịch sử `actions`.
+- `POST /api/moderation/reports/{report_id}/claim` — Tiếp nhận xử lý (`New -> In Review`).
+- `POST /api/moderation/reports/{report_id}/escalate` — Chuyển cấp `Escalated` lên `DepartmentAdmin` hoặc `SchoolAdmin` + ghi `audit_logs` & gửi `notifications`.
+- `POST /api/moderation/reports/{report_id}/resolve` — Kết luận vi phạm (`Resolved`), hỗ trợ `hideTargetContent` soft-delete `Message`/`File`.
+- `POST /api/moderation/reports/{report_id}/reject` — Bác bỏ báo cáo (`Rejected`).
+
+### Demo Accounts Seed (Sprint 3)
+Run from `backend/` (chỉ dùng cho môi trường dev/demo, không chạy khi `APP_ENV=production`):
+```powershell
+.\.venv\Scripts\python.exe -m scripts.seed_demo_accounts --password "<DemoPassword>"
+```
