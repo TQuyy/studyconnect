@@ -1,11 +1,15 @@
 // FR-MEMBER-01..05: Tầng gọi API quản lý thành viên nhóm (khung JS chuẩn của develop).
-import { API_BASE_URL, ApiError, getAuthSession } from "./authApi";
+import { API_BASE_URL, ApiError, getAuthSession } from "../services/authApi";
 
-// TODO(T-17): Đối chiếu với Nguyên để chốt đường dẫn & tên trường thực tế của backend.
+// TODO(T-17): Đối chiếu thêm membership_service.py cho members / role / transfer-leadership / leave.
 export const GROUP_MEMBER_ENDPOINTS = {
   members: (groupId) => `/api/groups/${encodeURIComponent(groupId)}/members`,
-  joinRequestAction: (groupId, requestId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}`,
+  joinRequests: (groupId) =>
+    `/api/groups/${encodeURIComponent(groupId)}/join-requests`,
+  approveJoinRequest: (groupId, requestId) =>
+    `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/approve`,
+  rejectJoinRequest: (groupId, requestId) =>
+    `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/reject`,
   memberRole: (groupId, userId) =>
     `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/role`,
   transferLeadership: (groupId) =>
@@ -43,7 +47,9 @@ function getStatusMessage(status, fallback) {
     case 409:
       return "Thao tác xung đột với trạng thái hiện tại của nhóm.";
     default:
-      return status >= 500 ? "Máy chủ đang gặp sự cố. Vui lòng thử lại sau." : fallback;
+      return status >= 500
+        ? "Máy chủ đang gặp sự cố. Vui lòng thử lại sau."
+        : fallback;
   }
 }
 
@@ -83,7 +89,7 @@ async function requestEnvelope(path, init, fallbackMessage) {
   return payload?.data;
 }
 
-// FR-MEMBER-01: Lấy danh sách thành viên & join_requests của nhóm.
+// FR-MEMBER-01: Lấy danh sách thành viên nhóm.
 export function fetchGroupMembers(groupId, signal) {
   return requestEnvelope(
     GROUP_MEMBER_ENDPOINTS.members(groupId),
@@ -92,21 +98,40 @@ export function fetchGroupMembers(groupId, signal) {
   );
 }
 
-// FR-MEMBER-02: Duyệt / từ chối yêu cầu xin vào nhóm.
-export function processJoinRequest(groupId, requestId, action, signal) {
+// FR-MEMBER-01: Lấy danh sách yêu cầu tham gia chờ duyệt.
+export function fetchJoinRequests(groupId, signal) {
   return requestEnvelope(
-    GROUP_MEMBER_ENDPOINTS.joinRequestAction(groupId, requestId),
-    {
-      method: "PATCH",
-      headers: buildHeaders(true),
-      body: JSON.stringify({ action }),
-      signal,
-    },
-    action === "approve" ? "Duyệt yêu cầu thất bại." : "Từ chối yêu cầu thất bại."
+    GROUP_MEMBER_ENDPOINTS.joinRequests(groupId),
+    { method: "GET", headers: buildHeaders(false), signal },
+    "Không thể tải danh sách yêu cầu tham gia."
   );
 }
 
-// FR-MEMBER-03: Bổ nhiệm / gỡ Phó nhóm (Leader <-> ViceLeader / Member).
+// FR-MEMBER-02: Duyệt / từ chối yêu cầu xin vào nhóm (khớp controller POST /approve & /reject).
+export function processJoinRequest(groupId, requestId, action, signal, reason) {
+  const isApprove = action === "approve";
+  const path = isApprove
+    ? GROUP_MEMBER_ENDPOINTS.approveJoinRequest(groupId, requestId)
+    : GROUP_MEMBER_ENDPOINTS.rejectJoinRequest(groupId, requestId);
+
+  const init = {
+    method: "POST",
+    headers: buildHeaders(!isApprove && Boolean(reason)),
+    signal,
+  };
+
+  if (!isApprove && reason) {
+    init.body = JSON.stringify({ reason });
+  }
+
+  return requestEnvelope(
+    path,
+    init,
+    isApprove ? "Duyệt yêu cầu thất bại." : "Từ chối yêu cầu thất bại."
+  );
+}
+
+// FR-MEMBER-03: Bổ nhiệm / gỡ Phó nhóm.
 export function updateMemberRole(groupId, userId, role, signal) {
   return requestEnvelope(
     GROUP_MEMBER_ENDPOINTS.memberRole(groupId, userId),
