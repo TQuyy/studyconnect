@@ -94,7 +94,7 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
   const isLeader = myRole === GROUP_ROLES.LEADER;
 
   const executeLoad = useCallback(
-    async ({ silent, controller }) => {
+    async ({ controller }) => {
       const membersData = await fetchGroupMembers(groupId, controller.signal);
       if (controller.signal.aborted) return;
 
@@ -159,7 +159,7 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
       }
 
       try {
-        await executeLoad({ silent, controller });
+        await executeLoad({ controller });
       } catch (err) {
         if (err?.name === "AbortError") return;
         const msg = getErrorText(err, "Không thể tải danh sách thành viên.");
@@ -181,7 +181,7 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     Promise.resolve()
       .then(() => {
         if (controller.signal.aborted) return null;
-        return executeLoad({ silent: false, controller });
+        return executeLoad({ controller });
       })
       .catch((err) => {
         if (err?.name === "AbortError") return;
