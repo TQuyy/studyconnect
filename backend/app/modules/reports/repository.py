@@ -693,6 +693,20 @@ def build_evidence_snapshot(
             (target_id,),
         ).fetchone()
         if row is None:
+            audit_row = connection.execute(
+                """
+                SELECT metadata->'removedReviewSnapshot'
+                FROM audit_logs
+                WHERE entity_type = 'reports'
+                  AND action = 'RESOLVE_REPORT'
+                  AND metadata->'removedReviewSnapshot'->>'reviewId' = %s
+                ORDER BY created_at DESC, log_id DESC
+                LIMIT 1
+                """,
+                (target_id,),
+            ).fetchone()
+            if audit_row and isinstance(audit_row[0], dict):
+                return {**audit_row[0], "isRemovedByModeration": True}
             return None
         return {
             "reviewId": row[0],
@@ -770,10 +784,12 @@ def soft_hide_target_content(
     target_type: str,
     target_id: str,
 ) -> tuple[bool, str | None]:
+    from app.modules.contributions import service as contribution_service
+
     if target_type == "Message":
         row = connection.execute(
             """
-            SELECT group_id::text, is_deleted
+            SELECT group_id::text, sender_id::text, is_deleted
             FROM group_messages
             WHERE message_id = %s::uuid
             FOR UPDATE
@@ -782,7 +798,7 @@ def soft_hide_target_content(
         ).fetchone()
         if row is None:
             return False, None
-        group_id, already_deleted = str(row[0]), bool(row[1])
+        group_id, sender_id, already_deleted = str(row[0]), str(row[1]), bool(row[2])
         if not already_deleted:
             connection.execute(
                 """
@@ -792,18 +808,83 @@ def soft_hide_target_content(
                 """,
                 (target_id,),
             )
+            connection.execute(
+                """
+                UPDATE contribution_metrics
+                SET valid_messages_cnt = GREATEST(valid_messages_cnt - 1, 0),
+                    updated_at = NOW()
+                WHERE group_id = %s::uuid AND user_id = %s::uuid
+                """,
+                (group_id, sender_id),
+            )
+            contribution_service.sync_member_contribution_in_tx(
+                connection,
+                group_id,
+                sender_id,
+            )
         return (not already_deleted), group_id
 
     if target_type == "File":
-        cursor = connection.execute(
+        row = connection.execute(
             """
-            UPDATE group_files
-            SET is_deleted = TRUE, deleted_at = COALESCE(deleted_at, NOW())
-            WHERE file_id = %s::uuid AND is_deleted = FALSE
+            SELECT group_id::text, owner_id::text, is_deleted
+            FROM group_files
+            WHERE file_id = %s::uuid
+            FOR UPDATE
             """,
             (target_id,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        group_id, owner_id, already_deleted = str(row[0]), str(row[1]), bool(row[2])
+        if not already_deleted:
+            connection.execute(
+                """
+                UPDATE group_files
+                SET is_deleted = TRUE, deleted_at = COALESCE(deleted_at, NOW())
+                WHERE file_id = %s::uuid AND is_deleted = FALSE
+                """,
+                (target_id,),
+            )
+            connection.execute(
+                """
+                UPDATE contribution_metrics
+                SET files_uploaded_cnt = GREATEST(files_uploaded_cnt - 1, 0),
+                    updated_at = NOW()
+                WHERE group_id = %s::uuid AND user_id = %s::uuid
+                """,
+                (group_id, owner_id),
+            )
+            contribution_service.sync_member_contribution_in_tx(
+                connection,
+                group_id,
+                owner_id,
+            )
+        return (not already_deleted), None
+
+    if target_type == "Review":
+        row = connection.execute(
+            """
+            SELECT group_id::text, reviewee_id::text
+            FROM member_reviews
+            WHERE review_id = %s::uuid
+            FOR UPDATE
+            """,
+            (target_id,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        group_id, reviewee_id = str(row[0]), str(row[1])
+        connection.execute(
+            "DELETE FROM member_reviews WHERE review_id = %s::uuid",
+            (target_id,),
         )
-        return (cursor.rowcount or 0) > 0, None
+        contribution_service.sync_member_contribution_in_tx(
+            connection,
+            group_id,
+            reviewee_id,
+        )
+        return True, None
 
     return False, None
 

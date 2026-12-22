@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from datetime import datetime, timezone
 import logging
+import time
 from typing import Any
 from urllib.parse import urlparse
 import uuid
@@ -26,10 +27,14 @@ MAX_SENDER_LENGTH = 100
 MAX_CONTENT_LENGTH = 2000
 MAX_FILE_URL_LENGTH = 2048
 MAX_TIMESTAMP_LENGTH = 64
+MIN_VALID_SIGNAL_MESSAGE_LEN = 5
+CHAT_SIGNAL_COOLDOWN_SECONDS = 5.0
+MAX_SIGNAL_TRACKED_MEMBERS = 1000
 
 _room_messages: OrderedDict[str, list[dict[str, object]]] = OrderedDict()
 _room_user_sids: dict[tuple[str, str], set[str]] = {}
 _sid_room_users: dict[str, set[tuple[str, str]]] = {}
+_last_chat_signal_state: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 
 _cors_origins = settings.get_cors_origins()
 sio = socketio.AsyncServer(
@@ -154,6 +159,64 @@ def _check_active_group_access(room_id: str, user_id: str) -> bool:
             (group_uuid, user_uuid),
         ).fetchone()
     return row is not None
+
+
+def _should_record_chat_signal(
+    room_id: str,
+    user_id: str,
+    raw_content: object,
+) -> bool:
+    """[FR-RATE-01] [OPEN-11] Chống spam tin nhắn ngắn ('ok'), trùng lặp hoặc bắn dồn dập cày điểm."""
+    if not isinstance(raw_content, str):
+        return False
+    normalized = " ".join(raw_content.strip().split())
+    if len(normalized) < MIN_VALID_SIGNAL_MESSAGE_LEN:
+        return False
+
+    norm_lower = normalized.lower()
+    now_mono = time.monotonic()
+    key = (room_id, user_id)
+    prev = _last_chat_signal_state.get(key)
+    if prev is not None:
+        prev_ts, prev_text = prev
+        if norm_lower == prev_text:
+            return False
+        if (now_mono - prev_ts) < CHAT_SIGNAL_COOLDOWN_SECONDS:
+            return False
+        _last_chat_signal_state.move_to_end(key)
+    elif len(_last_chat_signal_state) >= MAX_SIGNAL_TRACKED_MEMBERS:
+        _last_chat_signal_state.popitem(last=False)
+
+    _last_chat_signal_state[key] = (now_mono, norm_lower)
+    return True
+
+
+def _record_chat_message_signal(room_id: str, user_id: str) -> None:
+    """[FR-RATE-01] [OPEN-11] Tự động cộng tín hiệu tin nhắn hợp lệ (best-effort, không chặn chat)."""
+    pool = _resolve_db_pool()
+    if pool is None:
+        return
+    try:
+        from app.modules.contributions import service as contribution_service
+        from app.modules.contributions.schemas import RecordSignalInput
+
+        contribution_service.record_system_signal(
+            pool,
+            RecordSignalInput(
+                group_id=room_id,
+                user_id=user_id,
+                signal_type="valid_message",
+                delta=1,
+                touch_group_activity=True,
+            ),
+        )
+    except Exception:
+        logger.debug(
+            "Bỏ qua ghi nhận tín hiệu tin nhắn cho user=%s tại phòng=%s",
+            user_id,
+            room_id,
+            exc_info=True,
+        )
 
 
 async def _get_session_identity(sid: str) -> tuple[str, str | None]:
@@ -528,6 +591,8 @@ async def handle_send_message(sid: str, payload: object) -> None:
         return
 
     _save_message_to_memory(room_id, message_data)
+    if _should_record_chat_signal(room_id, user_id, message_data.get("content")):
+        await run_in_threadpool(_record_chat_message_signal, room_id, user_id)
     await sio.emit("receive_message", message_data, room=room_key)
 
 

@@ -44,6 +44,12 @@ Xem chi tiết đặc tả & mẫu JSON tại `docs/api-t13.md`:
 - `PUT /api/admin/users/{user_id}/roles` — Gán hoặc cập nhật phạm vi `DepartmentAdmin` / `Moderator` cho tài khoản đã có.
 - `DELETE /api/admin/users/{user_id}/roles/{assignment_id}` — Thu hồi một phân công vai trò/phạm vi cụ thể.
 
+### Contributions 50/50 & Peer Reviews (T-23)
+- `GET /api/study-groups/{group_id}/contributions/me` — Thành viên đang `Active` xem chỉ số tín hiệu hệ thống, điểm 50/50 (`systemScore`, `peerScore`, `finalScore`, `contributionLabel`) và nhận xét ẩn danh (`anonymousFeedbacks`, không lộ người chấm — `OPEN-06`, `OPEN-07`).
+- `GET /api/study-groups/{group_id}/contributions` — Bảng tổng quan mức đóng góp cả nhóm (chỉ `Leader` của phòng, `DepartmentAdmin` đúng khoa, hoặc `SchoolAdmin`; thành viên thường trả `403 GROUP_ROLE_FORBIDDEN`).
+- `POST /api/study-groups/{group_id}/reviews` — Gửi hoặc cập nhật đánh giá đóng góp (1–5 sao kèm `criteriaDetail` & `comment`), chống tự chấm (`400 SELF_REVIEW_FORBIDDEN`), giới hạn cooldown 7 ngày (`429 REVIEW_COOLDOWN_ACTIVE`), kiểm tra thời gian tham gia tối thiểu (cấu hình `REVIEW_MIN_MEMBERSHIP_HOURS`) và tự động gắn cờ rủi ro trả đũa vào `audit_logs` (`FR-RATE-04`, `FR-RATE-06`).
+- `POST /api/study-groups/{group_id}/contributions/signals` — Endpoint quản trị (`DepartmentAdmin` đúng khoa / `SchoolAdmin`) ghi nhận tín hiệu hệ thống (`valid_message`, `file_uploaded`, `schedule_updated`); đồng thời hệ thống tự đồng bộ từ DB và ghi nhận tự động tin nhắn hợp lệ từ Socket.IO (`FR-RATE-01`, `OPEN-11`).
+
 ### Reports & Moderation Escalation (T-33)
 - `POST /api/reports` — Người dùng `Active` gửi báo cáo vi phạm (`User`, `Message`, `File`, `Group`, `Review`), tự động gắn `department_id` của đối tượng.
 - `GET /api/reports/me` — Danh sách báo cáo do người dùng hiện tại đã gửi.

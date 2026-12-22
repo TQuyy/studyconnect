@@ -688,12 +688,19 @@ def close_report(
             current_status = report["status"]
             content_hidden = False
             hidden_message_group_id: str | None = None
+            removed_review_snapshot: dict[str, Any] | None = None
             should_purge_socket_message = (
                 params.target_status == "Resolved"
                 and params.hide_target_content
                 and report["targetType"] == "Message"
             )
             if params.target_status == "Resolved" and params.hide_target_content:
+                if report["targetType"] == "Review":
+                    removed_review_snapshot = repository.build_evidence_snapshot(
+                        connection,
+                        "Review",
+                        report["targetId"],
+                    )
                 content_hidden, hidden_message_group_id = (
                     repository.soft_hide_target_content(
                         connection,
@@ -721,6 +728,16 @@ def close_report(
                     note=params.resolution_note,
                 ),
             )
+            audit_metadata: dict[str, Any] = {
+                "previousStatus": current_status,
+                "newStatus": params.target_status,
+                "hideTargetContent": params.hide_target_content,
+                "contentHidden": content_hidden,
+                "departmentId": report["departmentId"],
+            }
+            if content_hidden and removed_review_snapshot is not None:
+                audit_metadata["removedReviewSnapshot"] = removed_review_snapshot
+
             repository.create_audit_log(
                 connection,
                 AuditLogEntry(
@@ -729,13 +746,7 @@ def close_report(
                     entity_type="reports",
                     entity_id=params.report_id,
                     reason=params.resolution_note,
-                    metadata={
-                        "previousStatus": current_status,
-                        "newStatus": params.target_status,
-                        "hideTargetContent": params.hide_target_content,
-                        "contentHidden": content_hidden,
-                        "departmentId": report["departmentId"],
-                    },
+                    metadata=audit_metadata,
                 ),
             )
 

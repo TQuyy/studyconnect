@@ -11,6 +11,7 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `tests/test_tv03_auth.py` | Squad 2 — Auth, OTP (2 phút / khóa 5 phút), JWT Login/Me/Logout | 11 | **PASS (11/11)** | Đã xác minh chống User Enumeration & Timing Attack |
 | `tests/test_admin_users.py` | Squad 2 — Admin quản lý tài khoản & phân công phạm vi (`T-13`) | 5 | **PASS (5/5)** | Đã xác minh chặn sửa `Pending Verification` & escape `ILIKE` |
+| `tests/test_contributions.py` | Squad 2 — Đánh giá đóng góp 50/50, tín hiệu hệ thống, ẩn danh & chống trả đũa (`T-23`) | 3 | **PASS (3/3)** | Khớp `contributionApi.js` (`T-24`), `Decimal` 50/50, chống spam rải đánh giá & phục hồi điểm sau khiếu nại |
 | `tests/test_reports_moderation.py` | Squad 2/5 — Báo cáo vi phạm 5 loại, phân quyền đa cấp & chuyển cấp `Escalated` (`T-33`) | 4 | **PASS (4/4)** | Khớp hợp đồng `API_Contract_4_Squads.md` & `reportApi.js` (`T-34`), khóa chặt phân quyền & chống xung đột lợi ích |
 | `tests/test_tv05_groups.py` & `test_tv05_join.py` | Squad 3 — Tạo/tìm phòng, Tham gia, Waitlist 24h (`T-05`, `T-15`) | 5 | **PASS (5/5)** | Pass đủ quota 10 nhóm (`BR-03`) & luồng Waitlist |
 | `tests/test_tv07_smoke.py` | Squad 4 — Upload Cloudinary, Hồ sơ PG, CORS, Socket.IO (`T-07`) | 13 | **PASS (13/13)** | Chạy qua `unittest` |
