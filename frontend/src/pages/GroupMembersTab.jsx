@@ -1,513 +1,477 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  approveMemberRequest,
-  assignDeputyMember,
   fetchGroupMembers,
-  leaveGroupMember,
-  rejectMemberRequest,
-  removeGroupMember,
-  transferGroupLeadership,
+  fetchJoinRequests,
+  GROUP_ROLES,
+  leaveGroup,
+  processJoinRequest,
+  transferLeadership,
+  updateMemberRole,
 } from "../services/groupMemberApi";
 
 const ROLE_LABELS = {
-  LEADER: "Trưởng nhóm",
-  DEPUTY: "Phó nhóm",
-  MEMBER: "Thành viên",
+  [GROUP_ROLES.LEADER]: "Trưởng nhóm",
+  [GROUP_ROLES.VICE_LEADER]: "Phó nhóm",
+  [GROUP_ROLES.MEMBER]: "Thành viên",
 };
 
-const STATUS_LABELS = {
-  ACTIVE: "Đang hoạt động",
-  PENDING: "Chờ duyệt",
-};
-
-function getMemberId(member) {
-  return member?.id ?? member?.userId ?? member?.memberId ?? "";
+function getErrorText(err, fallback) {
+  if (err?.message && err.message !== "Failed to fetch") {
+    return err.message;
+  }
+  return fallback;
 }
 
-function getMemberName(member) {
-  return (
-    member?.fullName ||
-    member?.name ||
-    member?.username ||
-    member?.email ||
-    "Thành viên"
-  );
+function getRequestId(req) {
+  return req?.requestId ?? req?.request_id ?? req?.id;
+}
+
+function getMemberId(member) {
+  return member?.userId ?? member?.user_id ?? member?.id;
 }
 
 function getMemberRole(member) {
-  return String(member?.role || "MEMBER").toUpperCase();
+  return member?.role ?? member?.groupRole ?? member?.group_role;
 }
 
-function getMemberStatus(member) {
-  return String(member?.status || "ACTIVE").toUpperCase();
+function getDisplayName(item) {
+  return item?.fullName ?? item?.full_name ?? "Thành viên";
 }
 
-export default function GroupMembersTab({
-  groupId,
-  currentUserId,
-  currentUserRole = "MEMBER",
-  onGroupLeft,
-  onMembersChanged,
-}) {
-  const [members, setMembers] = useState([]);
-  const [pendingRequests, setPendingRequests] = useState([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [roleFilter, setRoleFilter] = useState("ALL");
-  const [loading, setLoading] = useState(false);
-  const [busyKey, setBusyKey] = useState("");
+// NFR-SEC-04 / FR-PROFILE-03: Chỉ hiển thị email/MSSV nếu API trả về rõ ràng.
+function renderProtectedContact(member) {
+  const email =
+    Object.prototype.hasOwnProperty.call(member, "email") &&
+    typeof member.email === "string"
+      ? member.email.trim()
+      : "";
+  const studentCode =
+    Object.prototype.hasOwnProperty.call(member, "studentCode") &&
+    typeof member.studentCode === "string"
+      ? member.studentCode.trim()
+      : Object.prototype.hasOwnProperty.call(member, "student_code") &&
+          typeof member.student_code === "string"
+        ? member.student_code.trim()
+        : "";
+
+  const parts = [];
+  if (studentCode) parts.push(studentCode);
+  if (email) parts.push(email);
+
+  if (parts.length === 0) {
+    return (
+      <span className="italic text-slate-500 dark:text-slate-400">
+        Đã ẩn thông tin liên hệ
+      </span>
+    );
+  }
+  return <span>{parts.join(" · ")}</span>;
+}
+
+function normalizeRequestsPayload(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.items)) return payload.items;
+  if (Array.isArray(payload?.joinRequests)) return payload.joinRequests;
+  if (Array.isArray(payload?.join_requests)) return payload.join_requests;
+  return [];
+}
+
+export default function GroupMembersTab({ groupId, onLeftGroup }) {
+  // 4 trạng thái: loading | ready | empty | error
+  const [viewState, setViewState] = useState("loading");
   const [errorMessage, setErrorMessage] = useState("");
-  const [successMessage, setSuccessMessage] = useState("");
-  const [transferTargetId, setTransferTargetId] = useState("");
-  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [myRole, setMyRole] = useState(GROUP_ROLES.MEMBER);
+  const [members, setMembers] = useState([]);
+  const [joinRequests, setJoinRequests] = useState([]);
 
-  const normalizedRole = String(currentUserRole || "MEMBER").toUpperCase();
-  const isLeader = normalizedRole === "LEADER";
-  const isDeputy = normalizedRole === "DEPUTY";
-  const canManageRequests = isLeader || isDeputy;
+  const [busyId, setBusyId] = useState(null);
+  const [banner, setBanner] = useState(null);
 
-  const executeLoad = useCallback(async () => {
-    if (!groupId) {
-      setMembers([]);
-      setPendingRequests([]);
-      return;
-    }
+  const loadControllerRef = useRef(null);
 
-    setLoading(true);
-    setErrorMessage("");
+  const canManageRequests =
+    myRole === GROUP_ROLES.LEADER || myRole === GROUP_ROLES.VICE_LEADER;
+  const isLeader = myRole === GROUP_ROLES.LEADER;
 
-    try {
-      const data = await fetchGroupMembers(groupId);
-      const list = Array.isArray(data)
-        ? data
-        : Array.isArray(data?.members)
-          ? data.members
+  const executeLoad = useCallback(
+    async ({ controller }) => {
+      const membersData = await fetchGroupMembers(groupId, controller.signal);
+      if (controller.signal.aborted) return;
+
+      const nextMembers = Array.isArray(membersData)
+        ? membersData
+        : Array.isArray(membersData?.members)
+          ? membersData.members
           : [];
 
-      const activeList = list.filter(
-        (item) => getMemberStatus(item) !== "PENDING"
-      );
-      const pendingFromList = list.filter(
-        (item) => getMemberStatus(item) === "PENDING"
-      );
-      const pendingFromPayload = Array.isArray(data?.pendingRequests)
-        ? data.pendingRequests
-        : [];
+      const nextRole =
+        membersData?.myRole ||
+        membersData?.my_role ||
+        membersData?.groupRole ||
+        GROUP_ROLES.MEMBER;
 
-      setMembers(activeList);
-      setPendingRequests(
-        pendingFromPayload.length > 0 ? pendingFromPayload : pendingFromList
-      );
-    } catch (err) {
-      setErrorMessage(
-        err?.message || "Không thể tải danh sách thành viên của nhóm."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [groupId]);
+      let nextRequests = normalizeRequestsPayload(membersData);
+      let requestLoadError = null;
+
+      if (
+        nextRole === GROUP_ROLES.LEADER ||
+        nextRole === GROUP_ROLES.VICE_LEADER
+      ) {
+        try {
+          const reqData = await fetchJoinRequests(groupId, controller.signal);
+          if (controller.signal.aborted) return;
+          nextRequests = normalizeRequestsPayload(reqData);
+        } catch (reqErr) {
+          if (reqErr?.name === "AbortError") throw reqErr;
+          requestLoadError = getErrorText(
+            reqErr,
+            "Không thể tải danh sách yêu cầu tham gia."
+          );
+        }
+      }
+
+      setMyRole(nextRole);
+      setMembers(nextMembers);
+      setJoinRequests(nextRequests);
+
+      if (requestLoadError) {
+        setBanner({ type: "error", message: requestLoadError });
+      }
+
+      if (nextMembers.length === 0 && nextRequests.length === 0) {
+        setViewState("empty");
+      } else {
+        setViewState("ready");
+      }
+    },
+    [groupId]
+  );
+
+  const loadMembers = useCallback(
+    async ({ silent = false } = {}) => {
+      loadControllerRef.current?.abort();
+      const controller = new AbortController();
+      loadControllerRef.current = controller;
+
+      if (!silent) {
+        setViewState("loading");
+        setErrorMessage("");
+      }
+
+      try {
+        await executeLoad({ controller });
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        const msg = getErrorText(err, "Không thể tải danh sách thành viên.");
+        if (!silent) {
+          setErrorMessage(msg);
+          setViewState("error");
+        } else {
+          setBanner({ type: "error", message: msg });
+        }
+      }
+    },
+    [executeLoad]
+  );
 
   useEffect(() => {
-    executeLoad();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+
+    Promise.resolve()
+      .then(() => {
+        if (controller.signal.aborted) return null;
+        return executeLoad({ controller });
+      })
+      .catch((err) => {
+        if (err?.name === "AbortError") return;
+        setErrorMessage(getErrorText(err, "Không thể tải danh sách thành viên."));
+        setViewState("error");
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, [executeLoad]);
 
-  const filteredMembers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return members.filter((member) => {
-      const role = getMemberRole(member);
-      if (roleFilter !== "ALL" && role !== roleFilter) {
-        return false;
-      }
-      if (!q) return true;
-      const name = getMemberName(member).toLowerCase();
-      const email = String(member?.email || "").toLowerCase();
-      const code = String(member?.studentCode || member?.mssv || "").toLowerCase();
-      return name.includes(q) || email.includes(q) || code.includes(q);
-    });
-  }, [members, roleFilter, searchQuery]);
-
-  const eligibleTransferMembers = useMemo(() => {
-    return members.filter(
-      (member) => String(getMemberId(member)) !== String(currentUserId)
-    );
-  }, [members, currentUserId]);
-
-  const runAction = async (actionKey, actionFn, successText) => {
-    setBusyKey(actionKey);
-    setErrorMessage("");
-    setSuccessMessage("");
-
+  const handleRequestAction = async (requestId, action) => {
+    setBusyId(requestId);
     try {
-      await actionFn();
-      setSuccessMessage(successText);
-      await executeLoad();
-      onMembersChanged?.();
+      await processJoinRequest({ groupId, requestId, action });
+      setJoinRequests((prev) =>
+        prev.filter((item) => getRequestId(item) !== requestId)
+      );
+      setBanner({
+        type: "success",
+        message:
+          action === "approve"
+            ? "Đã duyệt yêu cầu tham gia nhóm."
+            : "Đã từ chối yêu cầu tham gia nhóm.",
+      });
+      await loadMembers({ silent: true });
     } catch (err) {
-      setErrorMessage(err?.message || "Thao tác không thành công.");
+      setBanner({
+        type: "error",
+        message: getErrorText(err, "Không thể xử lý yêu cầu tham gia."),
+      });
     } finally {
-      setBusyKey("");
+      setBusyId(null);
     }
   };
 
-  const handleApprove = (member) => {
+  const handleToggleDeputy = async (member) => {
     const memberId = getMemberId(member);
-    if (!memberId) return;
-    runAction(
-      `approve-${memberId}`,
-      () => approveMemberRequest(groupId, memberId),
-      `Đã duyệt yêu cầu tham gia của ${getMemberName(member)}.`
-    );
-  };
+    const currentRole = getMemberRole(member);
+    const nextRole =
+      currentRole === GROUP_ROLES.VICE_LEADER
+        ? GROUP_ROLES.MEMBER
+        : GROUP_ROLES.VICE_LEADER;
 
-  const handleReject = (member) => {
-    const memberId = getMemberId(member);
-    if (!memberId) return;
-    runAction(
-      `reject-${memberId}`,
-      () => rejectMemberRequest(groupId, memberId),
-      `Đã từ chối yêu cầu tham gia của ${getMemberName(member)}.`
-    );
-  };
-
-  const handleToggleDeputy = (member) => {
-    const memberId = getMemberId(member);
-    if (!memberId) return;
-    const nextRole = getMemberRole(member) === "DEPUTY" ? "MEMBER" : "DEPUTY";
-    runAction(
-      `deputy-${memberId}`,
-      () => assignDeputyMember(groupId, memberId, nextRole),
-      nextRole === "DEPUTY"
-        ? `Đã bổ nhiệm ${getMemberName(member)} làm Phó nhóm.`
-        : `Đã gỡ quyền Phó nhóm của ${getMemberName(member)}.`
-    );
-  };
-
-  const handleRemoveMember = (member) => {
-    const memberId = getMemberId(member);
-    if (!memberId) return;
-    runAction(
-      `remove-${memberId}`,
-      () => removeGroupMember(groupId, memberId),
-      `Đã xóa ${getMemberName(member)} khỏi nhóm.`
-    );
-  };
-
-  const handleTransferLeadership = async (e) => {
-    e.preventDefault();
-    if (!transferTargetId) {
-      setErrorMessage("Vui lòng chọn thành viên để chuyển quyền Trưởng nhóm.");
-      return;
+    setBusyId(memberId);
+    try {
+      await updateMemberRole({ groupId, userId: memberId, role: nextRole });
+      setMembers((prev) =>
+        prev.map((m) =>
+          getMemberId(m) === memberId ? { ...m, role: nextRole } : m
+        )
+      );
+      setBanner({
+        type: "success",
+        message:
+          nextRole === GROUP_ROLES.VICE_LEADER
+            ? `Đã bổ nhiệm ${getDisplayName(member)} làm Phó nhóm.`
+            : `Đã gỡ quyền Phó nhóm của ${getDisplayName(member)}.`,
+      });
+    } catch (err) {
+      setBanner({
+        type: "error",
+        message: getErrorText(err, "Cập nhật vai trò thất bại."),
+      });
+    } finally {
+      setBusyId(null);
     }
+  };
 
-    await runAction(
-      "transfer-leader",
-      () => transferGroupLeadership(groupId, transferTargetId),
-      "Đã chuyển quyền Trưởng nhóm thành công."
-    );
-    setTransferTargetId("");
+  const handleTransferLeader = async (member) => {
+    const memberId = getMemberId(member);
+    const memberName = getDisplayName(member);
+    if (!window.confirm(`Chuyển quyền Trưởng nhóm cho ${memberName}?`)) return;
+
+    setBusyId(memberId);
+    try {
+      await transferLeadership(groupId, memberId);
+      setBanner({
+        type: "success",
+        message: `Đã chuyển quyền Trưởng nhóm cho ${memberName}.`,
+      });
+      await loadMembers({ silent: true });
+    } catch (err) {
+      setBanner({
+        type: "error",
+        message: getErrorText(err, "Chuyển quyền Trưởng nhóm thất bại."),
+      });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleLeaveGroup = async () => {
-    setBusyKey("leave-group");
-    setErrorMessage("");
-    setSuccessMessage("");
+    const confirmText = isLeader
+      ? "Bạn đang là Trưởng nhóm. Rời nhóm sẽ để hệ thống tự động kế nhiệm theo quy định. Tiếp tục?"
+      : "Bạn chắc chắn muốn rời khỏi nhóm này?";
+    if (!window.confirm(confirmText)) return;
 
+    setBusyId("leave-group");
     try {
-      await leaveGroupMember(groupId);
-      setConfirmLeave(false);
-      onMembersChanged?.();
-      onGroupLeft?.();
+      await leaveGroup(groupId);
+      setBanner({ type: "success", message: "Bạn đã rời khỏi nhóm." });
+      onLeftGroup?.();
     } catch (err) {
-      setErrorMessage(err?.message || "Không thể rời khỏi nhóm.");
+      setBanner({
+        type: "error",
+        message: getErrorText(err, "Rời nhóm thất bại."),
+      });
     } finally {
-      setBusyKey("");
+      setBusyId(null);
     }
   };
 
+  if (viewState === "loading") {
+    return (
+      <div className="ulc-card p-6 space-y-3">
+        <div className="h-4 w-48 rounded bg-slate-200 dark:bg-slate-700 animate-pulse" />
+        <div className="h-12 rounded bg-slate-100 dark:bg-slate-800 animate-pulse" />
+        <div className="h-12 rounded bg-slate-100 dark:bg-slate-800 animate-pulse" />
+      </div>
+    );
+  }
+
+  if (viewState === "error") {
+    return (
+      <div className="ulc-card p-6 space-y-3">
+        <p className="text-sm text-red-600 dark:text-red-400">{errorMessage}</p>
+        <button
+          type="button"
+          onClick={() => loadMembers({ silent: false })}
+          className="ulc-btn-primary px-4 py-2 text-sm"
+        >
+          Thử lại
+        </button>
+      </div>
+    );
+  }
+
+  if (viewState === "empty") {
+    return (
+      <div className="ulc-card p-6 space-y-3">
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Nhóm hiện chưa có thành viên hoặc yêu cầu tham gia nào.
+        </p>
+        <button
+          type="button"
+          onClick={() => loadMembers({ silent: false })}
+          className="ulc-btn-secondary px-4 py-2 text-sm"
+        >
+          Tải lại
+        </button>
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-6">
-      {errorMessage && (
+    <div className="ulc-card p-6 space-y-6">
+      {banner && (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+          className={`p-3 text-sm rounded border ${
+            banner.type === "error"
+              ? "bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-800"
+              : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800"
+          }`}
         >
-          {errorMessage}
-        </div>
-      )}
-
-      {successMessage && (
-        <div
-          role="status"
-          className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700"
-        >
-          {successMessage}
+          {banner.message}
         </div>
       )}
 
       {canManageRequests && (
-        <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-base font-semibold text-slate-900">
-              Yêu cầu tham gia chờ duyệt ({pendingRequests.length})
-            </h3>
-            <button
-              type="button"
-              onClick={executeLoad}
-              disabled={loading || Boolean(busyKey)}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            >
-              Làm mới
-            </button>
-          </div>
+        <section className="space-y-3">
+          <h2 className="text-base font-semibold">
+            Yêu cầu tham gia ({joinRequests.length})
+          </h2>
 
-          {pendingRequests.length === 0 ? (
-            <p className="text-sm text-slate-500">
-              Hiện không có yêu cầu tham gia nào đang chờ duyệt.
+          {joinRequests.length === 0 ? (
+            <p className="text-sm italic text-slate-500 dark:text-slate-400">
+              Không có yêu cầu chờ duyệt.
             </p>
           ) : (
-            <ul className="divide-y divide-slate-100">
-              {pendingRequests.map((req) => {
-                const reqId = getMemberId(req);
-                const isApproving = busyKey === `approve-${reqId}`;
-                const isRejecting = busyKey === `reject-${reqId}`;
-
+            <div className="divide-y divide-slate-200 dark:divide-slate-700 rounded border border-slate-200 dark:border-slate-700">
+              {joinRequests.map((req) => {
+                const requestId = getRequestId(req);
                 return (
-                  <li
-                    key={reqId || getMemberName(req)}
-                    className="flex flex-wrap items-center justify-between gap-3 py-3"
+                  <div
+                    key={requestId}
+                    className="p-4 flex items-center justify-between gap-4 flex-wrap"
                   >
                     <div>
-                      <p className="text-sm font-medium text-slate-900">
-                        {getMemberName(req)}
+                      <p className="text-sm font-medium">{getDisplayName(req)}</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {renderProtectedContact(req)}
                       </p>
-                      {req?.email && (
-                        <p className="text-xs text-slate-500">{req.email}</p>
-                      )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() => handleApprove(req)}
-                        disabled={Boolean(busyKey)}
-                        className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                        disabled={busyId === requestId}
+                        onClick={() => handleRequestAction(requestId, "reject")}
+                        className="ulc-btn-secondary px-3 py-1.5 text-sm disabled:opacity-50"
                       >
-                        {isApproving ? "Đang duyệt..." : "Duyệt"}
+                        Từ chối
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleReject(req)}
-                        disabled={Boolean(busyKey)}
-                        className="rounded-md border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                        disabled={busyId === requestId}
+                        onClick={() => handleRequestAction(requestId, "approve")}
+                        className="ulc-btn-primary px-3 py-1.5 text-sm disabled:opacity-50"
                       >
-                        {isRejecting ? "Đang từ chối..." : "Từ chối"}
+                        Duyệt
                       </button>
                     </div>
-                  </li>
+                  </div>
                 );
               })}
-            </ul>
-          )}
-        </section>
-      )}
-
-      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-base font-semibold text-slate-900">
-            Danh sách thành viên ({filteredMembers.length}/{members.length})
-          </h3>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm tên, email, MSSV..."
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
-            />
-            <select
-              value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value)}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="ALL">Tất cả vai trò</option>
-              <option value="LEADER">Trưởng nhóm</option>
-              <option value="DEPUTY">Phó nhóm</option>
-              <option value="MEMBER">Thành viên</option>
-            </select>
-          </div>
-        </div>
-
-        {loading ? (
-          <p className="py-6 text-center text-sm text-slate-500">
-            Đang tải danh sách thành viên...
-          </p>
-        ) : filteredMembers.length === 0 ? (
-          <p className="py-6 text-center text-sm text-slate-500">
-            Không tìm thấy thành viên phù hợp.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
-              <thead>
-                <tr className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  <th className="py-2.5 pr-4">Thành viên</th>
-                  <th className="px-4 py-2.5">Vai trò</th>
-                  <th className="px-4 py-2.5">Trạng thái</th>
-                  <th className="py-2.5 pl-4 text-right">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredMembers.map((member) => {
-                  const memberId = getMemberId(member);
-                  const role = getMemberRole(member);
-                  const status = getMemberStatus(member);
-                  const isSelf =
-                    currentUserId !== undefined &&
-                    String(memberId) === String(currentUserId);
-
-                  return (
-                    <tr key={memberId || getMemberName(member)}>
-                      <td className="py-3 pr-4">
-                        <div className="font-medium text-slate-900">
-                          {getMemberName(member)}
-                          {isSelf && (
-                            <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-normal text-slate-600">
-                              Bạn
-                            </span>
-                          )}
-                        </div>
-                        {member?.email && (
-                          <div className="text-xs text-slate-500">
-                            {member.email}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-700">
-                          {ROLE_LABELS[role] || role}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {STATUS_LABELS[status] || status}
-                      </td>
-                      <td className="py-3 pl-4 text-right">
-                        {!isSelf && isLeader && role !== "LEADER" ? (
-                          <div className="inline-flex flex-wrap justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleDeputy(member)}
-                              disabled={Boolean(busyKey)}
-                              className="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                            >
-                              {role === "DEPUTY"
-                                ? "Gỡ Phó nhóm"
-                                : "Bổ nhiệm Phó nhóm"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveMember(member)}
-                              disabled={Boolean(busyKey)}
-                              className="rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-                            >
-                              Xóa khỏi nhóm
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      {isLeader && (
-        <section className="rounded-xl border border-amber-200 bg-amber-50/50 p-4">
-          <h3 className="mb-2 text-base font-semibold text-slate-900">
-            Chuyển quyền Trưởng nhóm
-          </h3>
-          <p className="mb-3 text-xs text-slate-600">
-            Sau khi chuyển quyền, bạn sẽ trở thành thành viên thường và mất quyền
-            quản lý cấp Trưởng nhóm.
-          </p>
-          <form
-            onSubmit={handleTransferLeadership}
-            className="flex flex-wrap items-center gap-3"
-          >
-            <select
-              value={transferTargetId}
-              onChange={(e) => setTransferTargetId(e.target.value)}
-              className="min-w-[220px] rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-amber-500 focus:outline-none"
-            >
-              <option value="">Chọn thành viên nhận quyền...</option>
-              {eligibleTransferMembers.map((member) => {
-                const memberId = getMemberId(member);
-                return (
-                  <option key={memberId} value={memberId}>
-                    {getMemberName(member)} ({ROLE_LABELS[getMemberRole(member)] || getMemberRole(member)})
-                  </option>
-                );
-              })}
-            </select>
-            <button
-              type="submit"
-              disabled={!transferTargetId || Boolean(busyKey)}
-              className="rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-            >
-              {busyKey === "transfer-leader"
-                ? "Đang chuyển..."
-                : "Chuyển quyền"}
-            </button>
-          </form>
-        </section>
-      )}
-
-      <section className="rounded-xl border border-rose-200 bg-white p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-rose-700">Rời nhóm</h3>
-            <p className="text-xs text-slate-600">
-              {isLeader
-                ? "Bạn đang là Trưởng nhóm. Hãy chuyển quyền Trưởng nhóm trước khi rời nếu hệ thống yêu cầu."
-                : "Bạn sẽ rời khỏi nhóm học tập này và cần xin duyệt lại nếu muốn tham gia sau."}
-            </p>
-          </div>
-
-          {!confirmLeave ? (
-            <button
-              type="button"
-              onClick={() => setConfirmLeave(true)}
-              disabled={Boolean(busyKey)}
-              className="rounded-md border border-rose-300 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-            >
-              Rời nhóm
-            </button>
-          ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleLeaveGroup}
-                disabled={busyKey === "leave-group"}
-                className="rounded-md bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700 disabled:opacity-50"
-              >
-                {busyKey === "leave-group" ? "Đang rời..." : "Xác nhận rời"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmLeave(false)}
-                disabled={busyKey === "leave-group"}
-                className="rounded-md border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-              >
-                Hủy
-              </button>
             </div>
           )}
+        </section>
+      )}
+
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-4 flex-wrap">
+          <h2 className="text-base font-semibold">
+            Thành viên nhóm ({members.length})
+          </h2>
+
+          <button
+            type="button"
+            disabled={busyId === "leave-group"}
+            onClick={handleLeaveGroup}
+            className="px-3 py-1.5 text-sm rounded bg-red-600 text-white hover:bg-red-700 dark:bg-red-500 dark:hover:bg-red-600 disabled:opacity-50"
+          >
+            {busyId === "leave-group" ? "Đang xử lý..." : "Rời nhóm"}
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-200 dark:divide-slate-700 rounded border border-slate-200 dark:border-slate-700">
+          {members.map((member) => {
+            const memberId = getMemberId(member);
+            const memberRole = getMemberRole(member);
+            return (
+              <div
+                key={memberId}
+                className="p-4 flex items-center justify-between gap-4 flex-wrap"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">
+                      {getDisplayName(member)}
+                    </span>
+                    <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                      {ROLE_LABELS[memberRole] || memberRole}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {renderProtectedContact(member)}
+                  </p>
+                </div>
+
+                {isLeader && memberRole !== GROUP_ROLES.LEADER && (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busyId === memberId}
+                      onClick={() => handleToggleDeputy(member)}
+                      className="ulc-btn-secondary px-3 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      {memberRole === GROUP_ROLES.VICE_LEADER
+                        ? "Gỡ Phó nhóm"
+                        : "Bổ nhiệm Phó nhóm"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === memberId}
+                      onClick={() => handleTransferLeader(member)}
+                      className="ulc-btn-primary px-3 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      Chuyển Trưởng nhóm
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>
   );
 }
+```[cite: 3]
