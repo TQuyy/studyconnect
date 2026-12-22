@@ -1,20 +1,22 @@
-// FR-MEMBER-01..05: Tầng gọi API quản lý thành viên nhóm (khung JS chuẩn của develop).
-import { API_BASE_URL, ApiError, getAuthSession } from "../services/authApi";
+// FR-MEMBER-01..04, FR-JOIN-06: Tầng gọi API quản lý thành viên & yêu cầu tham gia nhóm.
+import { API_BASE_URL, ApiError, getAuthSession } from "./authApi";
 
-// TODO(T-17): Đối chiếu thêm membership_service.py cho members / role / transfer-leadership / leave.
+// TODO(T-17): Xác nhận với Nguyên path thực tế theo chuẩn kebab-case số nhiều (/api/study-groups/...).
 export const GROUP_MEMBER_ENDPOINTS = {
-  members: (groupId) => `/api/groups/${encodeURIComponent(groupId)}/members`,
+  members: (groupId) =>
+    `/api/study-groups/${encodeURIComponent(groupId)}/members`,
   joinRequests: (groupId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/join-requests`,
+    `/api/study-groups/${encodeURIComponent(groupId)}/join-requests`,
   approveJoinRequest: (groupId, requestId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/approve`,
+    `/api/study-groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/approve`,
   rejectJoinRequest: (groupId, requestId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/reject`,
+    `/api/study-groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/reject`,
   memberRole: (groupId, userId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/role`,
+    `/api/study-groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}/role`,
   transferLeadership: (groupId) =>
-    `/api/groups/${encodeURIComponent(groupId)}/transfer-leadership`,
-  leave: (groupId) => `/api/groups/${encodeURIComponent(groupId)}/leave`,
+    `/api/study-groups/${encodeURIComponent(groupId)}/transfer-leadership`,
+  leave: (groupId) =>
+    `/api/study-groups/${encodeURIComponent(groupId)}/leave`,
 };
 
 export const GROUP_ROLES = {
@@ -63,7 +65,7 @@ async function requestEnvelope(path, init, fallbackMessage) {
     if (err?.name === "AbortError") throw err;
     throw new ApiError(
       "Không có kết nối mạng hoặc không thể kết nối tới máy chủ.",
-      0
+      { status: 0, errorCode: "NETWORK_ERROR" }
     );
   }
 
@@ -74,16 +76,25 @@ async function requestEnvelope(path, init, fallbackMessage) {
     void parseErr;
   }
 
+  const errorCode =
+    payload?.errorCode ||
+    payload?.error_code ||
+    payload?.code ||
+    (res.ok ? undefined : `HTTP_${res.status}`);
+
   if (!res.ok) {
     const message =
       payload?.message ||
       payload?.detail ||
       getStatusMessage(res.status, fallbackMessage);
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, { status: res.status, errorCode });
   }
 
   if (payload && typeof payload.success === "boolean" && !payload.success) {
-    throw new ApiError(payload.message || fallbackMessage, res.status);
+    throw new ApiError(payload.message || fallbackMessage, {
+      status: res.status,
+      errorCode: errorCode || "API_ERROR",
+    });
   }
 
   return payload?.data;
@@ -98,7 +109,7 @@ export function fetchGroupMembers(groupId, signal) {
   );
 }
 
-// FR-MEMBER-01: Lấy danh sách yêu cầu tham gia chờ duyệt.
+// FR-JOIN-06: Lấy danh sách yêu cầu tham gia chờ duyệt.
 export function fetchJoinRequests(groupId, signal) {
   return requestEnvelope(
     GROUP_MEMBER_ENDPOINTS.joinRequests(groupId),
@@ -107,8 +118,8 @@ export function fetchJoinRequests(groupId, signal) {
   );
 }
 
-// FR-MEMBER-02: Duyệt / từ chối yêu cầu xin vào nhóm (khớp controller POST /approve & /reject).
-export function processJoinRequest(groupId, requestId, action, signal, reason) {
+// FR-JOIN-06: Duyệt / từ chối yêu cầu xin vào nhóm (<= 3 tham số).
+export function processJoinRequest({ groupId, requestId, action, reason }, signal) {
   const isApprove = action === "approve";
   const path = isApprove
     ? GROUP_MEMBER_ENDPOINTS.approveJoinRequest(groupId, requestId)
@@ -131,8 +142,8 @@ export function processJoinRequest(groupId, requestId, action, signal, reason) {
   );
 }
 
-// FR-MEMBER-03: Bổ nhiệm / gỡ Phó nhóm.
-export function updateMemberRole(groupId, userId, role, signal) {
+// FR-MEMBER-02: Bổ nhiệm / gỡ Phó nhóm (<= 3 tham số).
+export function updateMemberRole({ groupId, userId, role }, signal) {
   return requestEnvelope(
     GROUP_MEMBER_ENDPOINTS.memberRole(groupId, userId),
     {
@@ -159,7 +170,7 @@ export function transferLeadership(groupId, newLeaderId, signal) {
   );
 }
 
-// FR-MEMBER-03 / BR-10 / AC-07: Rời nhóm (Trưởng nhóm rời -> backend tự kế nhiệm).
+// FR-MEMBER-04 / BR-10: Rời nhóm (Trưởng nhóm rời -> backend tự kế nhiệm).
 export function leaveGroup(groupId, signal) {
   return requestEnvelope(
     GROUP_MEMBER_ENDPOINTS.leave(groupId),
@@ -171,3 +182,4 @@ export function leaveGroup(groupId, signal) {
     "Rời nhóm thất bại."
   );
 }
+
