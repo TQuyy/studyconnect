@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as groupMemberApi from "../services/groupMemberApi";
+import {
+  GROUP_ROLES,
+  fetchGroupMembers,
+  fetchJoinRequests,
+  leaveGroup,
+  processJoinRequest,
+  transferLeadership,
+  updateMemberRole,
+} from "../services/groupMemberApi";
 
 const ROLE_LABELS = {
   LEADER: "Trưởng nhóm",
   VICELEADER: "Phó nhóm",
-  DEPUTY: "Phó nhóm",
   MEMBER: "Thành viên",
 };
 
@@ -13,14 +20,18 @@ const STATUS_LABELS = {
   PENDING: "Chờ duyệt",
 };
 
-function normalizeRole(role) {
-  const value = String(role || "MEMBER").toUpperCase();
-  if (value === "VICE_LEADER" || value === "DEPUTY") return "VICELEADER";
-  return value;
+function normalizeRoleKey(role) {
+  const raw = String(role || "MEMBER")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_-]+/g, "");
+  if (raw === "VICELEADER" || raw === "DEPUTY") return "VICELEADER";
+  if (raw === "LEADER") return "LEADER";
+  return "MEMBER";
 }
 
 function getMemberId(member) {
-  return member?.id ?? member?.userId ?? member?.memberId ?? "";
+  return member?.userId ?? member?.id ?? member?.memberId ?? "";
 }
 
 function getRequestId(request) {
@@ -29,7 +40,6 @@ function getRequestId(request) {
     request?.request_id ??
     request?.id ??
     request?.userId ??
-    request?.memberId ??
     ""
   );
 }
@@ -48,28 +58,10 @@ function getMemberStatus(member) {
   return String(member?.status || "ACTIVE").toUpperCase();
 }
 
-function getRoleApiValue(targetRole) {
-  const groupRoles = groupMemberApi.GROUP_ROLES;
-  if (targetRole === "VICELEADER") {
-    return groupRoles?.VICELEADER || groupRoles?.DEPUTY || "VICELEADER";
-  }
-  return groupRoles?.[targetRole] || targetRole;
-}
-
-async function callApiWithFallback(candidates, argsList) {
-  for (const name of candidates) {
-    const fn = groupMemberApi[name];
-    if (typeof fn === "function") {
-      return fn(...argsList);
-    }
-  }
-  throw new Error(`Thiếu API export tương thích: ${candidates.join(" / ")}`);
-}
-
 export default function GroupMembersTab({
   groupId,
   currentUserId,
-  currentUserRole = "MEMBER",
+  currentUserRole = GROUP_ROLES.MEMBER,
   onGroupLeft,
   onMembersChanged,
 }) {
@@ -84,13 +76,13 @@ export default function GroupMembersTab({
   const [successMessage, setSuccessMessage] = useState("");
   const [transferTargetId, setTransferTargetId] = useState("");
   const [confirmLeave, setConfirmLeave] = useState(false);
-  const [confirmRemoveId, setConfirmRemoveId] = useState("");
+  const [rejectReasonById, setRejectReasonById] = useState({});
 
   const abortRef = useRef(null);
 
-  const normalizedRole = normalizeRole(currentUserRole);
-  const isLeader = normalizedRole === "LEADER";
-  const isViceLeader = normalizedRole === "VICELEADER";
+  const currentRoleKey = normalizeRoleKey(currentUserRole);
+  const isLeader = currentRoleKey === "LEADER";
+  const isViceLeader = currentRoleKey === "VICELEADER";
   const canManageRequests = isLeader || isViceLeader;
 
   const loadData = useCallback(
@@ -114,46 +106,43 @@ export default function GroupMembersTab({
       setErrorMessage("");
 
       try {
-        const membersData = await callApiWithFallback(
-          ["fetchGroupMembers"],
-          [groupId, { signal: controller.signal }]
-        );
+        const membersPromise = fetchGroupMembers(groupId, controller.signal);
+        const requestsPromise = canManageRequests
+          ? fetchJoinRequests(groupId, controller.signal).catch((err) => {
+              if (err?.name === "AbortError") throw err;
+              return [];
+            })
+          : Promise.resolve([]);
 
-        const rawList = Array.isArray(membersData)
-          ? membersData
-          : Array.isArray(membersData?.members)
-            ? membersData.members
-            : [];
-
-        const activeMembers = rawList.filter(
-          (item) => getMemberStatus(item) !== "PENDING"
-        );
-
-        let requestsList = Array.isArray(membersData?.pendingRequests)
-          ? membersData.pendingRequests
-          : rawList.filter((item) => getMemberStatus(item) === "PENDING");
-
-        if (typeof groupMemberApi.fetchJoinRequests === "function") {
-          try {
-            const reqData = await groupMemberApi.fetchJoinRequests(groupId, {
-              signal: controller.signal,
-            });
-            requestsList = Array.isArray(reqData)
-              ? reqData
-              : Array.isArray(reqData?.requests)
-                ? reqData.requests
-                : Array.isArray(reqData?.pendingRequests)
-                  ? reqData.pendingRequests
-                  : requestsList;
-          } catch (reqErr) {
-            if (reqErr?.name === "AbortError") return;
-          }
-        }
+        const [membersData, requestsData] = await Promise.all([
+          membersPromise,
+          requestsPromise,
+        ]);
 
         if (controller.signal.aborted) return;
 
+        const memberList = Array.isArray(membersData)
+          ? membersData
+          : Array.isArray(membersData?.members)
+            ? membersData.members
+            : Array.isArray(membersData?.items)
+              ? membersData.items
+              : [];
+
+        const activeMembers = memberList.filter(
+          (item) => getMemberStatus(item) !== "PENDING"
+        );
+
+        const requestList = Array.isArray(requestsData)
+          ? requestsData
+          : Array.isArray(requestsData?.requests)
+            ? requestsData.requests
+            : Array.isArray(requestsData?.items)
+              ? requestsData.items
+              : [];
+
         setMembers(activeMembers);
-        setPendingRequests(requestsList);
+        setPendingRequests(requestList);
       } catch (err) {
         if (err?.name === "AbortError") return;
         setErrorMessage(
@@ -166,7 +155,7 @@ export default function GroupMembersTab({
         }
       }
     },
-    [groupId]
+    [canManageRequests, groupId]
   );
 
   useEffect(() => {
@@ -186,8 +175,8 @@ export default function GroupMembersTab({
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return members.filter((member) => {
-      const role = normalizeRole(member?.role);
-      if (roleFilter !== "ALL" && role !== roleFilter) {
+      const roleKey = normalizeRoleKey(member?.role);
+      if (roleFilter !== "ALL" && roleKey !== roleFilter) {
         return false;
       }
       if (!q) return true;
@@ -223,60 +212,40 @@ export default function GroupMembersTab({
     }
   };
 
-  const handleProcessRequest = (request, decision) => {
+  const handleProcessRequest = (request, action) => {
     const requestId = getRequestId(request);
     if (!requestId) return;
-    const isApprove = decision === "APPROVE";
+    const reason = String(rejectReasonById[requestId] || "").trim();
 
     runAction(
-      `${decision.toLowerCase()}-${requestId}`,
+      `${action}-${requestId}`,
       () =>
-        callApiWithFallback(
-          [
-            "processJoinRequest",
-            isApprove ? "approveMemberRequest" : "rejectMemberRequest",
-          ],
-          [groupId, requestId, decision]
-        ),
-      isApprove
+        processJoinRequest({
+          groupId,
+          requestId,
+          action,
+          reason: action === "reject" && reason ? reason : undefined,
+        }),
+      action === "approve"
         ? `Đã duyệt yêu cầu tham gia của ${getMemberName(request)}.`
         : `Đã từ chối yêu cầu tham gia của ${getMemberName(request)}.`
     );
   };
 
   const handleToggleViceLeader = (member) => {
-    const memberId = getMemberId(member);
-    if (!memberId) return;
-    const currentRole = normalizeRole(member?.role);
-    const nextRole = currentRole === "VICELEADER" ? "MEMBER" : "VICELEADER";
+    const userId = getMemberId(member);
+    if (!userId) return;
+    const currentKey = normalizeRoleKey(member?.role);
+    const nextRole =
+      currentKey === "VICELEADER" ? GROUP_ROLES.MEMBER : GROUP_ROLES.VICE_LEADER;
 
     runAction(
-      `role-${memberId}`,
-      () =>
-        callApiWithFallback(
-          ["updateMemberRole", "assignDeputyMember"],
-          [groupId, memberId, getRoleApiValue(nextRole)]
-        ),
-      nextRole === "VICELEADER"
+      `role-${userId}`,
+      () => updateMemberRole({ groupId, userId, role: nextRole }),
+      nextRole === GROUP_ROLES.VICE_LEADER
         ? `Đã bổ nhiệm ${getMemberName(member)} làm Phó nhóm.`
         : `Đã gỡ quyền Phó nhóm của ${getMemberName(member)}.`
     );
-  };
-
-  const handleRemoveMember = (member) => {
-    const memberId = getMemberId(member);
-    if (!memberId) return;
-
-    runAction(
-      `remove-${memberId}`,
-      () =>
-        callApiWithFallback(
-          ["removeGroupMember", "kickGroupMember"],
-          [groupId, memberId]
-        ),
-      `Đã xóa ${getMemberName(member)} khỏi nhóm.`
-    );
-    setConfirmRemoveId("");
   };
 
   const handleTransferLeadership = async (e) => {
@@ -288,11 +257,7 @@ export default function GroupMembersTab({
 
     await runAction(
       "transfer-leader",
-      () =>
-        callApiWithFallback(
-          ["transferLeadership", "transferGroupLeadership"],
-          [groupId, transferTargetId]
-        ),
+      () => transferLeadership(groupId, transferTargetId),
       "Đã chuyển quyền Trưởng nhóm thành công."
     );
     setTransferTargetId("");
@@ -304,10 +269,7 @@ export default function GroupMembersTab({
     setSuccessMessage("");
 
     try {
-      await callApiWithFallback(
-        ["leaveGroup", "leaveGroupMember"],
-        [groupId]
-      );
+      await leaveGroup(groupId);
       setConfirmLeave(false);
       onMembersChanged?.();
       onGroupLeft?.();
@@ -391,10 +353,22 @@ export default function GroupMembersTab({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={rejectReasonById[reqId] || ""}
+                        onChange={(e) =>
+                          setRejectReasonById((prev) => ({
+                            ...prev,
+                            [reqId]: e.target.value,
+                          }))
+                        }
+                        placeholder="Lý do từ chối (tùy chọn)"
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
                       <button
                         type="button"
-                        onClick={() => handleProcessRequest(req, "APPROVE")}
+                        onClick={() => handleProcessRequest(req, "approve")}
                         disabled={Boolean(busyKey)}
                         className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                       >
@@ -402,7 +376,7 @@ export default function GroupMembersTab({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleProcessRequest(req, "REJECT")}
+                        onClick={() => handleProcessRequest(req, "reject")}
                         disabled={Boolean(busyKey)}
                         className="rounded-md border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-700 dark:text-rose-300 dark:hover:bg-rose-950/50"
                       >
@@ -494,12 +468,11 @@ export default function GroupMembersTab({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredMembers.map((member) => {
                   const memberId = getMemberId(member);
-                  const role = normalizeRole(member?.role);
+                  const roleKey = normalizeRoleKey(member?.role);
                   const status = getMemberStatus(member);
                   const isSelf =
                     currentUserId !== undefined &&
                     String(memberId) === String(currentUserId);
-                  const isConfirmingRemove = confirmRemoveId === String(memberId);
 
                   return (
                     <tr key={memberId || getMemberName(member)}>
@@ -520,39 +493,124 @@ export default function GroupMembersTab({
                       </td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-700 dark:bg-blue-950/70 dark:text-blue-300">
-                          {ROLE_LABELS[role] || role}
+                          {ROLE_LABELS[roleKey] || member?.role || "Thành viên"}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
                         {STATUS_LABELS[status] || status}
                       </td>
                       <td className="py-3 pl-4 text-right">
-                        {!isSelf && isLeader && role !== "LEADER" ? (
-                          <div className="inline-flex flex-wrap justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleViceLeader(member)}
-                              disabled={Boolean(busyKey)}
-                              className="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              {role === "VICELEADER"
-                                ? "Gỡ Phó nhóm"
-                                : "Bổ nhiệm Phó nhóm"}
-                            </button>
+                        {!isSelf && isLeader && roleKey !== "LEADER" ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleViceLeader(member)}
+                            disabled={Boolean(busyKey)}
+                            className="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            {roleKey === "VICELEADER"
+                              ? "Gỡ Phó nhóm"
+                              : "Bổ nhiệm Phó nhóm"}
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400 dark:text-slate-500">
+                            —
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
-                            {!isConfirmingRemove ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmRemoveId(String(memberId))
-                                }
-                                disabled={Boolean(busyKey)}
-                                className="rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-700 dark:text-rose-300 dark:hover:bg-rose-950/50"
-                              >
-                                Xóa khỏi nhóm
-                              </button>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  
+      {isLeader && (
+        <section className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 dark:border-amber-800/70 dark:bg-amber-950/30">
+          <h3 className="mb-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+            Chuyển quyền Trưởng nhóm
+          </h3>
+          <p className="mb-3 text-xs text-slate-600 dark:text-slate-300">
+            Sau khi chuyển quyền, bạn sẽ mất quyền quản lý cấp Trưởng nhóm.
+          </p>
+          <form
+            onSubmit={handleTransferLeadership}
+            className="flex flex-wrap items-center gap-3"
+          >
+            <select
+              value={transferTargetId}
+              onChange={(e) => setTransferTargetId(e.target.value)}
+              className="min-w-[220px] rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              <option value="">Chọn thành viên nhận quyền...</option>
+              {eligibleTransferMembers.map((member) => {
+                const memberId = getMemberId(member);
+                const roleKey = normalizeRoleKey(member?.role);
+                return (
+                  <option key={memberId} value={memberId}>
+                    {getMemberName(member)} ({ROLE_LABELS[roleKey] || roleKey})
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="submit"
+              disabled={!transferTargetId || Boolean(busyKey)}
+              className="rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              {busyKey === "transfer-leader"
+                ? "Đang chuyển..."
+                : "Chuyển quyền"}
+            </button>
+          </form>
+        </section>
+      )}
+
+      <section className="rounded-xl border border-rose-200 bg-white p-4 dark:border-rose-900/70 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-rose-700 dark:text-rose-400">
+              Rời nhóm
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {isLeader
+                ? "Bạn đang là Trưởng nhóm. Khi rời nhóm, hệ thống sẽ tự kế nhiệm theo quy tắc BR-10."
+                : "Bạn sẽ rời khỏi nhóm học tập này và cần xin duyệt lại nếu muốn tham gia sau."}
+            </p>
+          </div>
+
+          {!confirmLeave ? (
+            <button
+              type="button"
+              onClick={() => setConfirmLeave(true)}
+              disabled={Boolean(busyKey)}
+              className="rounded-md border border-rose-300 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-700 dark:text-rose-300 dark:hover:bg-rose-950/50"
+            >
+              Rời nhóm
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleLeaveGroup}
+                disabled={busyKey === "leave-group"}
+                className="rounded-md bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {busyKey === "leave-group" ? "Đang rời..." : "Xác nhận rời"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmLeave(false)}
+                disabled={busyKey === "leave-group"}
+                className="rounded-md border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Hủy
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
