@@ -474,4 +474,3 @@ export default function GroupMembersTab({ groupId, onLeftGroup }) {
     </div>
   );
 }
-```[cite: 3]
