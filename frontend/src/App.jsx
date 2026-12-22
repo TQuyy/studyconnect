@@ -1,4 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import AuthLayout from './components/AuthLayout'
 import Layout from './components/Layout'
 import { ThemeProvider } from './context/ThemeContext'
 import ContributionPage from './pages/ContributionPage'
@@ -15,15 +16,17 @@ export default function App() {
     <ThemeProvider>
       <BrowserRouter>
         <Routes>
+          <Route element={<AuthLayout />}>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/register" element={<RegisterPage />} />
+            <Route path="/verify-otp" element={<VerifyOtpPage />} />
+          </Route>
           <Route element={<Layout />}>
             <Route path="/" element={<Navigate to="/rooms" replace />} />
             <Route path="/rooms" element={<RoomsPage />} />
             <Route path="/rooms/create" element={<CreateRoomPage />} />
             <Route path="/rooms/:roomId/contributions" element={<ContributionPage />} />
             <Route path="/contributions" element={<ContributionPage />} />
-            <Route path="/login" element={<LoginPage />} />
-            <Route path="/register" element={<RegisterPage />} />
-            <Route path="/verify-otp" element={<VerifyOtpPage />} />
             <Route path="/admin/rooms/approval" element={<RoomApprovalPage />} />
             <Route path="/admin/accounts" element={<AccountManagementPage />} />
             <Route path="*" element={<Navigate to="/rooms" replace />} />
