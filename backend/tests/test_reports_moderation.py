@@ -68,8 +68,8 @@ def reports_env() -> Iterator[tuple[TestClient, SeedData, dict[str, str]]]:
         with pool.connection() as conn:
             with conn.transaction():
                 conn.execute(
-                    "INSERT INTO student_profiles (user_id, department_id) VALUES (%s::uuid, %s::uuid)",
-                    (seed.member_id, seed.dept_b_id),
+                    "INSERT INTO student_profiles (user_id, department_id, student_code) VALUES (%s::uuid, %s::uuid, %s)",
+                    (seed.member_id, seed.dept_b_id, f"SV{uuid.uuid4().hex[:8]}"),
                 )
                 conn.execute(
                     """
@@ -138,7 +138,7 @@ def reports_env() -> Iterator[tuple[TestClient, SeedData, dict[str, str]]]:
                 conn.execute(
                     """
                     INSERT INTO contribution_metrics (group_id, user_id, valid_messages_cnt, system_score, peer_score, final_score)
-                    VALUES (%s::uuid, %s::uuid, 12, 85.00, 30.00, 57.50)
+                    VALUES (%s::uuid, %s::uuid, 18, 4.50, 1.50, 3.00)
                     """,
                     (seed.group_active_id, seed.vice_leader_id),
                 )
@@ -376,6 +376,7 @@ def test_submit_all_five_report_types_and_enforce_group_member_permissions(
 
 def test_moderation_queue_scope_dual_role_isolation_and_evidence_snapshots(
     reports_env: tuple[TestClient, SeedData, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """[OPEN-09] [AC-10] [AC-11] [FR-CHAT-05] Kiểm tra lọc phạm vi đơn/đa vai trò và bằng chứng gốc."""
     client, seed, ids = reports_env
@@ -504,8 +505,24 @@ def test_moderation_queue_scope_dual_role_isolation_and_evidence_snapshots(
     assert rev_detail.status_code == 200
     snapshot_rev = rev_detail.json()["data"]["evidenceSnapshot"]
     assert snapshot_rev["score"] == 1
-    assert snapshot_rev["systemScore"] == 85.0
-    assert snapshot_rev["finalScore"] == 57.5
+    assert snapshot_rev["systemScore"] == 4.5
+    assert snapshot_rev["finalScore"] == 3.0
+
+    # [P2-10] Bằng chứng User mặc định không trả studentCode ẩn theo privacy_settings
+    user_detail = client.get(f"/api/moderation/reports/{rep_b_spam}", headers=school_headers)
+    assert user_detail.status_code == 200
+    assert "studentCode" not in user_detail.json()["data"]["evidenceSnapshot"]
+
+    # [P2-9] Giới hạn tốc độ gửi báo cáo theo người báo cáo (429 REPORT_RATE_LIMIT_EXCEEDED)
+    monkeypatch.setattr(settings, "report_max_per_minute", 2)
+    rate_blocked = client.post(
+        "/api/reports",
+        headers=student_headers,
+        json={"targetType": "Group", "targetId": seed.group_c_pending_id, "reason": "Spam bao cao lien tuc"},
+    )
+    assert rate_blocked.status_code == 429
+    assert rate_blocked.json()["errorCode"] == "REPORT_RATE_LIMIT_EXCEEDED"
+    monkeypatch.setattr(settings, "report_max_per_minute", 5)
 
 
 def test_claim_escalate_tier_locks_peer_hijack_and_conflict_of_interest(
@@ -569,6 +586,11 @@ def test_claim_escalate_tier_locks_peer_hijack_and_conflict_of_interest(
     assert claim_res.json()["data"]["status"] == "In Review"
     assert claim_res.json()["data"]["assignedTo"] == seed.moderator_id
 
+    # [P2-10] Bằng chứng File không trả khóa nội bộ storageKey
+    file_detail_in_review = client.get(f"/api/moderation/reports/{rep_file_id}", headers=mod_a_headers)
+    assert file_detail_in_review.status_code == 200
+    assert "storageKey" not in file_detail_in_review.json()["data"]["evidenceSnapshot"]
+
     claim_again = client.post(f"/api/moderation/reports/{rep_file_id}/claim", headers=dept_a_headers)
     assert claim_again.status_code == 409
     assert claim_again.json()["errorCode"] == "REPORT_NOT_CLAIMABLE"
@@ -609,6 +631,12 @@ def test_claim_escalate_tier_locks_peer_hijack_and_conflict_of_interest(
     assert dept_queue_after_esc1[0]["reportId"] == rep_file_id
     assert dept_queue_after_esc1[0]["escalatedTo"] == "DepartmentAdmin"
 
+    # [P2-1] Khi báo cáo đã chuyển lên DepartmentAdmin: Moderator gọi chi tiết GET /{id} bị chặn 403, DepartmentAdmin nhận 200
+    mod_detail_esc1 = client.get(f"/api/moderation/reports/{rep_file_id}", headers=mod_a_headers)
+    assert mod_detail_esc1.status_code == 403
+    assert mod_detail_esc1.json()["errorCode"] == "ESCALATED_REPORT_REQUIRES_ADMIN"
+    assert client.get(f"/api/moderation/reports/{rep_file_id}", headers=dept_a_headers).status_code == 200
+
     assert (
         client.post(
             f"/api/moderation/reports/{rep_file_id}/resolve",
@@ -646,6 +674,13 @@ def test_claim_escalate_tier_locks_peer_hijack_and_conflict_of_interest(
     school_queue_after_esc2 = client.get("/api/moderation/reports", headers=school_headers).json()["data"]["items"]
     assert school_queue_after_esc2[0]["reportId"] == rep_file_id
     assert school_queue_after_esc2[0]["escalatedTo"] == "SchoolAdmin"
+
+    # [P2-1] Khi báo cáo đã chuyển lên SchoolAdmin: cả Moderator lẫn DepartmentAdmin gọi GET /{id} đều bị chặn 403, chỉ SchoolAdmin nhận 200
+    for lower_tier_headers in (mod_a_headers, dept_a_headers):
+        detail_esc2 = client.get(f"/api/moderation/reports/{rep_file_id}", headers=lower_tier_headers)
+        assert detail_esc2.status_code == 403
+        assert detail_esc2.json()["errorCode"] == "ESCALATED_TO_SCHOOL_ADMIN_ONLY"
+    assert client.get(f"/api/moderation/reports/{rep_file_id}", headers=school_headers).status_code == 200
 
     dept_reesc = client.post(
         f"/api/moderation/reports/{rep_file_id}/escalate",
@@ -750,7 +785,54 @@ def test_claim_escalate_tier_locks_peer_hijack_and_conflict_of_interest(
         == 200
     )
 
-    # 5. Xung đột lợi ích (Conflict of Interest):
+    # [P2-11] Chuyển cấp lên Khoa chưa có DepartmentAdmin đang Active (Dept C) -> fallback gửi thông báo cho SchoolAdmin
+    global_mod_id = str(uuid.uuid4())
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO users (user_id, email, password_hash, full_name, status) VALUES (%s::uuid, %s, 'hash', 'Global Mod', 'Active')",
+                (global_mod_id, f"gmod_{uuid.uuid4().hex[:8]}@hcmus.edu.vn"),
+            )
+            conn.execute(
+                "INSERT INTO user_role_assignments (user_id, role, department_id) VALUES (%s::uuid, 'Moderator', NULL)",
+                (global_mod_id,),
+            )
+    try:
+        before_school_notifs = 0
+        with pool.connection() as conn:
+            before_school_notifs = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE user_id = %s::uuid",
+                (seed.school_admin_id,),
+            ).fetchone()[0]
+
+        rep_dept_c = client.post(
+            "/api/reports",
+            headers=leader_headers,
+            json={"targetType": "Group", "targetId": seed.group_c_pending_id, "reason": "Nhom Khoa C vi pham"},
+        ).json()["data"]["reportId"]
+        global_mod_headers = _auth_headers(global_mod_id)
+        assert client.post(f"/api/moderation/reports/{rep_dept_c}/claim", headers=global_mod_headers).status_code == 200
+        assert (
+            client.post(
+                f"/api/moderation/reports/{rep_dept_c}/escalate",
+                headers=global_mod_headers,
+                json={"escalateTo": "DepartmentAdmin", "note": "Khoa C chua co Admin khoa, he thong tu bao Admin truong"},
+            ).status_code
+            == 200
+        )
+        with pool.connection() as conn:
+            after_school_notifs = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE user_id = %s::uuid",
+                (seed.school_admin_id,),
+            ).fetchone()[0]
+        assert after_school_notifs == before_school_notifs + 1
+    finally:
+        with pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM audit_logs WHERE actor_id = %s::uuid", (global_mod_id,))
+                conn.execute("DELETE FROM moderation_actions WHERE actor_id = %s::uuid", (global_mod_id,))
+                conn.execute("DELETE FROM user_role_assignments WHERE user_id = %s::uuid", (global_mod_id,))
+                conn.execute("DELETE FROM users WHERE user_id = %s::uuid", (global_mod_id,))
     # 5a. Moderator / Admin khoa không được tự xử lý báo cáo do chính mình gửi
     rep_self_submitted = client.post(
         "/api/reports",

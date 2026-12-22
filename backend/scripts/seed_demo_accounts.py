@@ -1,6 +1,7 @@
 import argparse
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 import bcrypt
 import psycopg
@@ -85,9 +86,25 @@ DEMO_USERS = [
 ]
 
 
-def seed_demo_accounts(raw_password: str) -> list[tuple[str, str, str]]:
+def _is_local_database_url(db_url: str) -> bool:
+    try:
+        host = (urlparse(db_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
+def seed_demo_accounts(
+    raw_password: str,
+    *,
+    allow_remote_db: bool = False,
+) -> list[tuple[str, str, str]]:
     if settings.app_env == "production":
         raise RuntimeError("Refusing to seed demo accounts when APP_ENV=production.")
+    if not allow_remote_db and not _is_local_database_url(settings.database_url):
+        raise RuntimeError(
+            "DATABASE_URL points to a remote database. Pass --allow-remote-db (and use a strong unique password) to confirm seeding demo accounts."
+        )
     if len(raw_password.encode("utf-8")) < 8 or len(raw_password.encode("utf-8")) > 72:
         raise ValueError("Demo password must be 8..72 UTF-8 bytes.")
 
@@ -195,13 +212,22 @@ def main() -> None:
         default=os.environ.get("DEMO_ACCOUNT_PASSWORD", ""),
         help="Password for all seeded demo accounts (or set DEMO_ACCOUNT_PASSWORD).",
     )
+    parser.add_argument(
+        "--allow-remote-db",
+        action="store_true",
+        default=os.environ.get("ALLOW_REMOTE_DEMO_SEED", "").strip() == "1",
+        help="Confirm seeding demo accounts when DATABASE_URL points to a remote host.",
+    )
     args = parser.parse_args()
     if not args.password:
         raise SystemExit(
             "Please pass --password '<DemoPassword>' or set DEMO_ACCOUNT_PASSWORD env var."
         )
 
-    created = seed_demo_accounts(args.password)
+    created = seed_demo_accounts(
+        args.password,
+        allow_remote_db=bool(args.allow_remote_db),
+    )
     for email, role, scope in created:
         print(f"Seeded {email} | role={role} | scope={scope}")
 

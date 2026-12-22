@@ -90,18 +90,23 @@ def _ensure_accessible_group(
     return group
 
 
-def sync_member_contribution_in_tx(
+def _calculate_member_contribution_readonly(
     connection: Connection[Any],
     group_id: str,
     user_id: str,
 ) -> dict[str, Any]:
+    """[P2-6] Tính toán chỉ đọc (không UPSERT, không giữ write-lock) cho các endpoint GET."""
     counters = repository.fetch_raw_metric_counters(connection, group_id, user_id)
     system_score = compute_system_score(
         counters.valid_messages_cnt,
         counters.files_uploaded_cnt,
         counters.schedule_updates_cnt,
     )
-    final_score = compute_final_score(system_score, counters.peer_score)
+    if counters.review_count == 0 and settings.review_unreviewed_uses_system_score:
+        final_score = system_score
+    else:
+        final_score = compute_final_score(system_score, counters.peer_score)
+
     has_data = any(
         (
             counters.valid_messages_cnt > 0,
@@ -111,20 +116,6 @@ def sync_member_contribution_in_tx(
         )
     )
     label = resolve_contribution_label(final_score, has_data)
-
-    repository.upsert_contribution_metric(
-        connection,
-        MetricUpsertData(
-            group_id=group_id,
-            user_id=user_id,
-            valid_messages_cnt=counters.valid_messages_cnt,
-            files_uploaded_cnt=counters.files_uploaded_cnt,
-            schedule_updates_cnt=counters.schedule_updates_cnt,
-            system_score=system_score,
-            peer_score=counters.peer_score,
-            final_score=final_score,
-        ),
-    )
     return {
         "groupId": group_id,
         "userId": user_id,
@@ -137,6 +128,29 @@ def sync_member_contribution_in_tx(
         "contributionLabel": label,
         "reviewCount": counters.review_count,
     }
+
+
+def sync_member_contribution_in_tx(
+    connection: Connection[Any],
+    group_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Tính toán và lưu bảng contribution_metrics — chỉ gọi từ các thao tác ghi (POST/moderation/signal)."""
+    summary = _calculate_member_contribution_readonly(connection, group_id, user_id)
+    repository.upsert_contribution_metric(
+        connection,
+        MetricUpsertData(
+            group_id=group_id,
+            user_id=user_id,
+            valid_messages_cnt=summary["validMessagesCnt"],
+            files_uploaded_cnt=summary["filesUploadedCnt"],
+            schedule_updates_cnt=summary["scheduleUpdatesCnt"],
+            system_score=summary["systemScore"],
+            peer_score=summary["peerScore"],
+            final_score=summary["finalScore"],
+        ),
+    )
+    return summary
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -217,28 +231,36 @@ def get_my_contribution(
     group_id: str,
     actor: CurrentUser,
 ) -> dict[str, Any]:
-    """[FR-RATE-01,05] [OPEN-05..07] Thành viên ACTIVE xem điểm 50/50 và nhận xét ẩn danh của mình."""
+    """[FR-RATE-01,05] [OPEN-05..07] [P2-4,P2-6] Đọc chỉ số đóng góp 50/50 và nhận xét ẩn danh (chỉ đọc)."""
     with pool.connection() as connection:
-        with connection.transaction():
-            _ensure_accessible_group(connection, group_id)
-            membership = repository.get_active_membership(connection, group_id, actor.user_id)
-            if membership is None:
-                raise AppError(
-                    403,
-                    "NOT_GROUP_MEMBER",
-                    "Bạn không phải thành viên đang hoạt động của nhóm này.",
-                )
-
-            summary = sync_member_contribution_in_tx(connection, group_id, actor.user_id)
-            anonymous_feedbacks = repository.list_anonymous_feedbacks(
-                connection,
-                group_id,
-                actor.user_id,
+        _ensure_accessible_group(connection, group_id)
+        membership = repository.get_active_membership(connection, group_id, actor.user_id)
+        if membership is None:
+            raise AppError(
+                403,
+                "NOT_GROUP_MEMBER",
+                "Bạn không phải thành viên đang hoạt động của nhóm này.",
             )
+
+        summary = _calculate_member_contribution_readonly(connection, group_id, actor.user_id)
+        min_reviews_for_feedback = settings.review_min_count_to_show_feedback
+        if summary["reviewCount"] < min_reviews_for_feedback:
+            return {
+                **summary,
+                "anonymousFeedbacks": [],
+                "feedbackHiddenForAnonymity": summary["reviewCount"] > 0,
+            }
+
+        anonymous_feedbacks = repository.list_anonymous_feedbacks(
+            connection,
+            group_id,
+            actor.user_id,
+        )
 
     return {
         **summary,
         "anonymousFeedbacks": anonymous_feedbacks,
+        "feedbackHiddenForAnonymity": False,
     }
 
 
@@ -288,33 +310,36 @@ def get_group_contributions_overview(
     group_id: str,
     actor: CurrentUser,
 ) -> dict[str, Any]:
-    """[FR-RATE-05] [OPEN-07] Bảng tổng quan điểm 50/50 cả nhóm (Leader / DepartmentAdmin đúng khoa / SchoolAdmin)."""
+    """[FR-RATE-05] [OPEN-07] [P2-6] Bảng tổng quan điểm 50/50 cả nhóm (chỉ đọc, không giữ khóa ghi)."""
     with pool.connection() as connection:
-        with connection.transaction():
-            group = repository.get_study_group_info(connection, group_id)
-            if group is None:
-                raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+        group = repository.get_study_group_info(connection, group_id)
+        if group is None:
+            raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
 
-            _ensure_can_view_group_overview(connection, group, actor)
-            members = repository.list_active_group_members(connection, group_id)
-            items: list[dict[str, Any]] = []
-            for member in members:
-                summary = sync_member_contribution_in_tx(connection, group_id, member["userId"])
-                items.append(
-                    {
-                        "userId": member["userId"],
-                        "fullName": member["fullName"],
-                        "groupRole": member["groupRole"],
-                        "validMessagesCnt": summary["validMessagesCnt"],
-                        "filesUploadedCnt": summary["filesUploadedCnt"],
-                        "scheduleUpdatesCnt": summary["scheduleUpdatesCnt"],
-                        "systemScore": summary["systemScore"],
-                        "peerScore": summary["peerScore"],
-                        "finalScore": summary["finalScore"],
-                        "contributionLabel": summary["contributionLabel"],
-                        "reviewCount": summary["reviewCount"],
-                    }
-                )
+        _ensure_can_view_group_overview(connection, group, actor)
+        members = repository.list_active_group_members(connection, group_id)
+        items: list[dict[str, Any]] = []
+        for member in members:
+            summary = _calculate_member_contribution_readonly(
+                connection,
+                group_id,
+                member["userId"],
+            )
+            items.append(
+                {
+                    "userId": member["userId"],
+                    "fullName": member["fullName"],
+                    "groupRole": member["groupRole"],
+                    "validMessagesCnt": summary["validMessagesCnt"],
+                    "filesUploadedCnt": summary["filesUploadedCnt"],
+                    "scheduleUpdatesCnt": summary["scheduleUpdatesCnt"],
+                    "systemScore": summary["systemScore"],
+                    "peerScore": summary["peerScore"],
+                    "finalScore": summary["finalScore"],
+                    "contributionLabel": summary["contributionLabel"],
+                    "reviewCount": summary["reviewCount"],
+                }
+            )
 
     items.sort(key=lambda item: (-item["finalScore"], item["fullName"].lower()))
     return {
@@ -406,6 +431,31 @@ def submit_member_review(
                             429,
                             "REVIEW_COOLDOWN_ACTIVE",
                             f"Bạn đã đánh giá thành viên này trong chu kỳ {settings.review_cooldown_days} ngày hiện tại. Còn khoảng {wait_text} nữa mới có thể cập nhật lại.",
+                        )
+            else:
+                removed_at = repository.get_latest_moderated_review_removal_at(
+                    connection,
+                    data.group_id,
+                    reviewer_id,
+                    reviewee_id,
+                )
+                if removed_at is not None:
+                    cooldown = timedelta(days=settings.review_cooldown_days)
+                    elapsed_since_removal = datetime.now(timezone.utc) - _to_utc(removed_at)
+                    if elapsed_since_removal < cooldown:
+                        remaining_secs = max(
+                            1,
+                            int(
+                                math.ceil(
+                                    (cooldown - elapsed_since_removal).total_seconds()
+                                )
+                            ),
+                        )
+                        wait_text = _format_remaining_cooldown(remaining_secs)
+                        raise AppError(
+                            403,
+                            "REVIEW_BLOCKED_AFTER_MODERATION",
+                            f"Đánh giá trước của bạn cho thành viên này đã bị gỡ do vi phạm quy định. Vui lòng chờ thêm khoảng {wait_text} trước khi gửi đánh giá mới.",
                         )
 
             recent_reviews_cnt = repository.count_recent_reviews_by_reviewer(

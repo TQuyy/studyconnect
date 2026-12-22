@@ -189,6 +189,32 @@ def has_open_report_on_review(
     return row is not None
 
 
+def get_latest_moderated_review_removal_at(
+    connection: Connection[Any],
+    group_id: str,
+    reviewer_id: str,
+    reviewee_id: str,
+) -> datetime | None:
+    """[P2-2] Lấy thời điểm gần nhất đánh giá của cặp (reviewer, reviewee) bị Kiểm duyệt gỡ do vi phạm."""
+    row = connection.execute(
+        """
+        SELECT created_at
+        FROM audit_logs
+        WHERE entity_type = 'reports'
+          AND action = 'RESOLVE_REPORT'
+          AND metadata->'removedReviewMeta'->>'groupId' = %s
+          AND metadata->'removedReviewMeta'->>'reviewerId' = %s
+          AND metadata->'removedReviewMeta'->>'revieweeId' = %s
+        ORDER BY created_at DESC, log_id DESC
+        LIMIT 1
+        """,
+        (group_id, reviewer_id, reviewee_id),
+    ).fetchone()
+    if row is None or not isinstance(row[0], datetime):
+        return None
+    return row[0]
+
+
 def get_recent_reverse_low_review(
     connection: Connection[Any],
     group_id: str,
@@ -379,6 +405,7 @@ def increment_signal_counter(
     signal_type: SystemSignalType,
     delta: int,
 ) -> None:
+    baseline = fetch_raw_metric_counters(connection, group_id, user_id)
     msg_delta = delta if signal_type == "valid_message" else 0
     file_delta = delta if signal_type == "file_uploaded" else 0
     sched_delta = delta if signal_type == "schedule_updated" else 0
@@ -389,12 +416,21 @@ def increment_signal_counter(
         )
         VALUES (%s::uuid, %s::uuid, %s, %s, %s, NOW())
         ON CONFLICT (group_id, user_id) DO UPDATE
-        SET valid_messages_cnt = contribution_metrics.valid_messages_cnt + EXCLUDED.valid_messages_cnt,
-            files_uploaded_cnt = contribution_metrics.files_uploaded_cnt + EXCLUDED.files_uploaded_cnt,
-            schedule_updates_cnt = contribution_metrics.schedule_updates_cnt + EXCLUDED.schedule_updates_cnt,
+        SET valid_messages_cnt = %s,
+            files_uploaded_cnt = %s,
+            schedule_updates_cnt = %s,
             updated_at = NOW()
         """,
-        (group_id, user_id, msg_delta, file_delta, sched_delta),
+        (
+            group_id,
+            user_id,
+            baseline.valid_messages_cnt + msg_delta,
+            baseline.files_uploaded_cnt + file_delta,
+            baseline.schedule_updates_cnt + sched_delta,
+            baseline.valid_messages_cnt + msg_delta,
+            baseline.files_uploaded_cnt + file_delta,
+            baseline.schedule_updates_cnt + sched_delta,
+        ),
     )
 
 

@@ -3,6 +3,7 @@ from typing import Any
 from psycopg import Connection
 from psycopg_pool import ConnectionPool
 
+from app.config.env import settings
 from app.exceptions import AppError
 from app.middlewares.rbac import CurrentUser
 from app.modules.chat import socket_service
@@ -336,6 +337,7 @@ def create_user_report(
                 (payload.target_type, target_info),
             )
 
+            repository.acquire_reporter_rate_lock(connection, actor.user_id)
             if repository.has_open_duplicate_report(
                 connection,
                 actor.user_id,
@@ -346,6 +348,17 @@ def create_user_report(
                     409,
                     "DUPLICATE_OPEN_REPORT",
                     "Bạn đã gửi báo cáo cho đối tượng này và báo cáo vẫn đang được xử lý.",
+                )
+
+            recent_reports_cnt = repository.count_recent_reports_by_reporter(
+                connection,
+                actor.user_id,
+            )
+            if recent_reports_cnt >= settings.report_max_per_minute:
+                raise AppError(
+                    429,
+                    "REPORT_RATE_LIMIT_EXCEEDED",
+                    f"Bạn gửi báo cáo quá nhanh (tối đa {settings.report_max_per_minute} lượt/phút). Vui lòng thử lại sau.",
                 )
 
             created_report = repository.insert_report(
@@ -416,6 +429,31 @@ def list_moderation_queue(
     }
 
 
+def _ensure_escalation_view_permission(
+    connection: Connection[Any],
+    actor: CurrentUser,
+    report: dict[str, Any],
+) -> None:
+    """[P2-1] Đồng bộ quyền xem chi tiết báo cáo Escalated với quyền hiển thị trên hàng đợi."""
+    if report["status"] != "Escalated" or actor.is_school_admin():
+        return
+
+    current_target = _resolve_effective_escalation_target(connection, report)
+    if current_target == "SchoolAdmin":
+        raise AppError(
+            403,
+            "ESCALATED_TO_SCHOOL_ADMIN_ONLY",
+            "Báo cáo đã được chuyển cấp lên Admin trường, chỉ Admin trường mới có quyền xem chi tiết và xử lý.",
+        )
+
+    if not _is_dept_admin_for_report(actor, report):
+        raise AppError(
+            403,
+            "ESCALATED_REPORT_REQUIRES_ADMIN",
+            "Báo cáo đã được chuyển cấp lên Khoa, chỉ Admin khoa phụ trách hoặc Admin trường mới có quyền xem chi tiết và xử lý.",
+        )
+
+
 def get_moderation_report_detail(
     pool: ConnectionPool,
     actor: CurrentUser,
@@ -427,6 +465,7 @@ def get_moderation_report_detail(
             raise AppError(404, "REPORT_NOT_FOUND", "Không tìm thấy báo cáo vi phạm.")
 
         _ensure_actor_can_access_report(actor, report)
+        _ensure_escalation_view_permission(connection, actor, report)
         evidence_snapshot = repository.build_evidence_snapshot(
             connection,
             report["targetType"],
@@ -689,6 +728,7 @@ def close_report(
             content_hidden = False
             hidden_message_group_id: str | None = None
             removed_review_snapshot: dict[str, Any] | None = None
+            removed_review_meta: dict[str, str] | None = None
             should_purge_socket_message = (
                 params.target_status == "Resolved"
                 and params.hide_target_content
@@ -699,6 +739,10 @@ def close_report(
                     removed_review_snapshot = repository.build_evidence_snapshot(
                         connection,
                         "Review",
+                        report["targetId"],
+                    )
+                    removed_review_meta = repository.get_review_pair_meta(
+                        connection,
                         report["targetId"],
                     )
                 content_hidden, hidden_message_group_id = (
@@ -737,6 +781,8 @@ def close_report(
             }
             if content_hidden and removed_review_snapshot is not None:
                 audit_metadata["removedReviewSnapshot"] = removed_review_snapshot
+            if content_hidden and removed_review_meta is not None:
+                audit_metadata["removedReviewMeta"] = removed_review_meta
 
             repository.create_audit_log(
                 connection,

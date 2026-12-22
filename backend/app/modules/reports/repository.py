@@ -306,6 +306,55 @@ def has_open_duplicate_report(
     return row is not None
 
 
+def acquire_reporter_rate_lock(
+    connection: Connection[Any],
+    reporter_id: str,
+) -> None:
+    lock_key = f"report_submit_rate:{reporter_id}"
+    connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (lock_key,),
+    )
+
+
+def count_recent_reports_by_reporter(
+    connection: Connection[Any],
+    reporter_id: str,
+    window_seconds: int = 60,
+) -> int:
+    row = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM reports
+        WHERE reporter_id = %s::uuid
+          AND created_at >= NOW() - (%s * INTERVAL '1 second')
+        """,
+        (reporter_id, window_seconds),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def get_review_pair_meta(
+    connection: Connection[Any],
+    review_id: str,
+) -> dict[str, str] | None:
+    row = connection.execute(
+        """
+        SELECT group_id::text, reviewer_id::text, reviewee_id::text
+        FROM member_reviews
+        WHERE review_id = %s::uuid
+        """,
+        (review_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "groupId": str(row[0]),
+        "reviewerId": str(row[1]),
+        "revieweeId": str(row[2]),
+    }
+
+
 def insert_report(
     connection: Connection[Any],
     *,
@@ -543,7 +592,17 @@ def build_evidence_snapshot(
     if target_type == "User":
         row = connection.execute(
             """
-            SELECT u.user_id::text, u.full_name, u.email, u.status::text, sp.student_code, d.name
+            SELECT
+                u.user_id::text,
+                u.full_name,
+                u.email,
+                u.status::text,
+                CASE
+                    WHEN COALESCE((sp.privacy_settings->>'show_student_code')::boolean, FALSE)
+                    THEN sp.student_code
+                    ELSE NULL
+                END AS visible_student_code,
+                d.name
             FROM users u
             LEFT JOIN student_profiles sp ON sp.user_id = u.user_id
             LEFT JOIN departments d ON d.department_id = sp.department_id
@@ -553,14 +612,16 @@ def build_evidence_snapshot(
         ).fetchone()
         if row is None:
             return None
-        return {
+        snapshot: dict[str, Any] = {
             "userId": row[0],
             "fullName": row[1],
             "email": row[2],
             "status": row[3],
-            "studentCode": row[4],
             "departmentName": row[5],
         }
+        if row[4] is not None:
+            snapshot["studentCode"] = row[4]
+        return snapshot
 
     if target_type == "Group":
         row = connection.execute(
@@ -639,7 +700,6 @@ def build_evidence_snapshot(
                 gf.file_name,
                 gf.mime_type,
                 gf.file_size_bytes,
-                gf.storage_key,
                 gf.is_deleted,
                 gf.deleted_at,
                 gf.created_at
@@ -660,10 +720,9 @@ def build_evidence_snapshot(
             "fileName": row[4],
             "mimeType": row[5],
             "fileSizeBytes": int(row[6]),
-            "storageKey": row[7],
-            "isDeleted": bool(row[8]),
-            "deletedAt": row[9].isoformat() if row[9] else None,
-            "createdAt": row[10].isoformat() if row[10] else None,
+            "isDeleted": bool(row[7]),
+            "deletedAt": row[8].isoformat() if row[8] else None,
+            "createdAt": row[9].isoformat() if row[9] else None,
         }
 
     if target_type == "Review":
@@ -894,9 +953,7 @@ def find_escalation_recipient_ids(
     escalate_to: str,
     department_id: str | None,
 ) -> list[str]:
-    if escalate_to == "DepartmentAdmin":
-        if department_id is None:
-            return []
+    if escalate_to == "DepartmentAdmin" and department_id is not None:
         rows = connection.execute(
             """
             SELECT DISTINCT ura.user_id::text
@@ -908,7 +965,9 @@ def find_escalation_recipient_ids(
             """,
             (department_id,),
         ).fetchall()
-        return [row[0] for row in rows]
+        if rows:
+            return [row[0] for row in rows]
+        # Fallback sang SchoolAdmin nếu Khoa chưa có DepartmentAdmin đang Active (P2-11)
 
     rows = connection.execute(
         """

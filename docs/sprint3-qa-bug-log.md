@@ -14,7 +14,7 @@
 | `tests/test_contributions.py` | Squad 2 — Đánh giá đóng góp 50/50, tín hiệu hệ thống, ẩn danh & chống trả đũa (`T-23`) | 3 | **PASS (3/3)** | Khớp `contributionApi.js` (`T-24`), `Decimal` 50/50, chống spam rải đánh giá & phục hồi điểm sau khiếu nại |
 | `tests/test_reports_moderation.py` | Squad 2/5 — Báo cáo vi phạm 5 loại, phân quyền đa cấp & chuyển cấp `Escalated` (`T-33`) | 4 | **PASS (4/4)** | Khớp hợp đồng `API_Contract_4_Squads.md` & `reportApi.js` (`T-34`), khóa chặt phân quyền & chống xung đột lợi ích |
 | `tests/test_tv05_groups.py` & `test_tv05_join.py` | Squad 3 — Tạo/tìm phòng, Tham gia, Waitlist 24h (`T-05`, `T-15`) | 5 | **PASS (5/5)** | Pass đủ quota 10 nhóm (`BR-03`) & luồng Waitlist |
-| `tests/test_tv07_smoke.py` | Squad 4 — Upload Cloudinary, Hồ sơ PG, CORS, Socket.IO (`T-07`) | 13 | **PASS (13/13)** | Chạy qua `unittest` |
+| `tests/test_tv07_smoke.py` | Squad 4 — Upload Cloudinary, Hồ sơ PG, CORS, Socket.IO (`T-07`) | 13 | **PASS (13/13)** | Chạy chuẩn qua `unittest`; nếu chạy qua `pytest` cần đặt `DB_OPTIONAL_ON_STARTUP=true` cho ca test DB down |
 | `tests/test_tv07_leadership.py` & `test_tv07_leadership_pg.py` | Squad 4 — Bổ nhiệm phó nhóm, chuyển trưởng nhóm, kế nhiệm (`T-17`) | 12 | **PASS (12/12)** | Xác minh `OPEN-05` & `BR-10` trên PostgreSQL |
 | `tests/test_rbac.py` | Squad 5 — Middleware RBAC & phạm vi Khoa (`T-09`) | 13 | **PASS (13/13)** | Đã xác minh fallback `JWT_SECRET_KEY` khi `JWT_SECRET` rỗng |
 | `tests/test_admin_groups.py` | Squad 5 — Admin duyệt/từ chối phòng học (`T-09`) | 14 | **PASS (12 pass, 1 xfail, 1 xpass)** | `test_fastapi_validation_400_returns_details` đã pass (`XPASS`) |
@@ -44,8 +44,26 @@ Chạy script idempotent từ thư mục `backend/` (chỉ dùng cho môi trư�
 
 ```powershell
 cd backend
+# Nếu chạy trên DB local:
 .\.venv\Scripts\python.exe -m scripts.seed_demo_accounts --password "<MatKhauDemoManh>"
+
+# Nếu chạy trên DB từ xa (Supabase dev/demo), bắt buộc thêm --allow-remote-db để xác nhận chủ đích:
+.\.venv\Scripts\python.exe -m scripts.seed_demo_accounts --password "<MatKhauDemoManh>" --allow-remote-db
 ```
+
+> **Lưu ý an toàn:** Không dùng mật khẩu yếu trên DB Supabase dùng chung của nhóm, và nên vô hiệu hóa/xóa các tài khoản `*.demo@*` sau khi kết thúc buổi bảo vệ.
+
+---
+
+## 4. Ghi chú Phối hợp Liên Squad (Tránh Conflict & Lệch Logic khi Merge)
+
+- **Phối hợp với `TV-07` (Squad 4 — `chat/socket_service.py` & `T-27`):**
+  - PR này có bổ sung hàm dọn cache RAM `purge_and_notify_moderated_message` và bộ lọc chống spam tín hiệu chat `_should_record_chat_signal` trong `app/modules/chat/socket_service.py` (lưu trong RAM tiến trình đơn worker cho MVP demo).
+  - Khi `TV-07` triển khai `T-27` lưu tin nhắn chat thật vào bảng `group_messages`, hàm `fetch_raw_metric_counters` của `contributions` sẽ tự động đếm trực tiếp từ `group_messages` (`is_deleted = FALSE`, dài `>= 5` ký tự, khử trùng lặp), nên `T-27` **không cần** gọi thêm `record_system_signal("valid_message")` thủ công để tránh đếm đôi.
+- **Phối hợp với `TV-09` (Squad 5 — `middlewares/rbac.py`):**
+  - PR có gắn thêm `_credentials = Depends(HTTPBearer(auto_error=False))` vào `get_current_user` trong `app/middlewares/rbac.py` để đồng bộ nút `Authorize` 🔒 trên Swagger `/docs` (vẫn giữ nguyên 100% logic xác thực và `X-User-Id` fallback ở môi trường dev/test).
+- **Quy ước thiết kế đã chốt:**
+  - `SchoolAdmin` là cấp xử lý cao nhất toàn trường nên được miễn trừ kiểm tra `CONFLICT_OF_INTEREST` để đảm bảo không có báo cáo nào rơi vào thế bế tắc không ai xử lý được.
 
 ### Danh sách tài khoản được khởi tạo (đều ở trạng thái `Active`)
 

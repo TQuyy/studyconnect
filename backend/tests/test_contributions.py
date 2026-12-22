@@ -228,6 +228,7 @@ def test_pure_50_50_decimal_formula_chat_antispam_and_openapi_security() -> None
 
 def test_system_signals_soft_delete_decrement_50_50_and_strict_anonymity(
     contrib_env: tuple[TestClient, SeedData, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """[FR-RATE-01..05] [OPEN-05..07] Tín hiệu hệ thống giảm khi xóa mềm, loại bỏ đánh giá của user bị khóa & ẩn danh."""
     client, seed, extra = contrib_env
@@ -279,6 +280,24 @@ def test_system_signals_soft_delete_decrement_50_50_and_strict_anonymity(
     ).json()["data"]
     assert member_before_del["filesUploadedCnt"] == 1
     assert member_before_del["systemScore"] == 0.5
+    assert member_before_del["finalScore"] == 0.25
+
+    # [P2-6] GET /contributions/me là thao tác chỉ đọc, KHÔNG tự ý UPSERT dòng mới vào contribution_metrics
+    with pool.connection() as conn:
+        metric_rows_after_get = conn.execute(
+            "SELECT COUNT(*) FROM contribution_metrics WHERE group_id = %s::uuid AND user_id = %s::uuid",
+            (group_id, seed.member_id),
+        ).fetchone()[0]
+    assert metric_rows_after_get == 0
+
+    # [P2-3] Nếu bật cờ review_unreviewed_uses_system_score=True, khi chưa có ai chấm thì finalScore = systemScore
+    monkeypatch.setattr(settings, "review_unreviewed_uses_system_score", True)
+    unreviewed_full = client.get(
+        f"/api/study-groups/{group_id}/contributions/me",
+        headers=member_headers,
+    ).json()["data"]
+    assert unreviewed_full["finalScore"] == 0.5
+    monkeypatch.setattr(settings, "review_unreviewed_uses_system_score", False)
 
     with pool.connection() as conn:
         with conn.transaction():
@@ -692,6 +711,31 @@ def test_group_overview_rbac_criteria_consistency_burst_ratelimit_and_retaliatio
     ).json()["data"]
     assert restored_me["peerScore"] == 4.0  # Phục hồi về đúng 4.00 từ đánh giá hợp lệ của Leader!
     assert restored_me["reviewCount"] == 1
+
+    # [P2-4] Khi cấu hình ngưỡng tối thiểu hiển thị nhận xét = 3 cho nhóm nhỏ, ẩn nhận xét nhưng vẫn tính đủ điểm
+    monkeypatch.setattr(settings, "review_min_count_to_show_feedback", 3)
+    hidden_fb_me = client.get(
+        f"/api/study-groups/{group_id}/contributions/me",
+        headers=member_headers,
+    ).json()["data"]
+    assert hidden_fb_me["peerScore"] == 4.0
+    assert hidden_fb_me["anonymousFeedbacks"] == []
+    assert hidden_fb_me["feedbackHiddenForAnonymity"] is True
+    monkeypatch.setattr(settings, "review_min_count_to_show_feedback", 1)
+
+    # [P2-2] Kẻ vừa bị Kiểm duyệt gỡ đánh giá trả đũa KHÔNG thể gửi lại ngay đánh giá 1 sao mới cho nạn nhân!
+    re_attack = client.post(
+        f"/api/study-groups/{group_id}/reviews",
+        headers=vice_headers,
+        json={
+            "revieweeId": seed.member_id,
+            "score": 1,
+            "comment": "Bị gỡ xong cố tình gửi lại 1 sao ngay lập tức",
+        },
+    )
+    assert re_attack.status_code == 403
+    assert re_attack.json()["errorCode"] == "REVIEW_BLOCKED_AFTER_MODERATION"
+    assert "chờ thêm khoảng" in re_attack.json()["message"]
 
     # Bằng chứng gốc 1 sao vẫn được lưu giữ nguyên vẹn khi tra cứu lại chi tiết báo cáo đã đóng
     resolved_detail = client.get(
