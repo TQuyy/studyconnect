@@ -14,17 +14,18 @@ import { useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useTheme } from '../context/ThemeContext'
 import { getAuthSession } from '../services/authApi'
+import NotificationDropdown from './NotificationDropdown'
 
 const workspaceNavItems = [
   { to: '/rooms', label: 'Khám phá phòng', icon: Search, end: true },
   { to: '/rooms/create', label: 'Tạo phòng', icon: Plus, end: false },
 ]
-
 const authNavItems = [
   { to: '/login', label: 'Đăng nhập', icon: LogIn },
   { to: '/register', label: 'Đăng ký', icon: UserPlus },
   { to: '/verify-otp', label: 'Xác thực OTP', icon: KeyRound },
 ]
+
 
 // Mục quản trị: chỉ hiện với vai trò quản trị tương ứng (server vẫn kiểm tra quyền)
 const adminNavItems = [
@@ -58,6 +59,7 @@ export default function Layout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   const session = getAuthSession()
+  const hasToken = Boolean(session?.accessToken || session?.token)
   const displayName = session?.user?.fullName || 'Sinh viên HCMUS'
   const roleLabel = session?.user?.role || 'Sinh viên'
   const visibleAdminNavItems = adminNavItems.filter((item) =>
@@ -222,6 +224,7 @@ export default function Layout() {
         {/* Thanh tiêu đề (Header 72px theo Figma ULC) */}
         <header className="sticky top-0 z-20 flex h-[72px] shrink-0 items-center justify-between gap-3 border-b border-ulc-border bg-ulc-surface px-4 dark:border-ulc-dark-border dark:bg-ulc-dark-surface sm:px-6 lg:px-10">
           <div className="flex min-w-0 items-center gap-3">
+             {hasToken && <NotificationDropdown />}
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
